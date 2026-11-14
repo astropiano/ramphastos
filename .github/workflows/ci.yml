@@ -89,4 +89,10 @@ jobs:
           npm ci
           npm pkg set "dependencies.ramphastos-client=^${VERSION#v}" --workspace ramphastos-react
           npm version ${VERSION#v} --workspace ramphastos-client --workspace ramphastos-react --no-git-tag-version
-          npm publish --workspace ramphastos-client --workspace ramphastos-react --access public --provenance
+          # Prereleases need an explicit dist-tag on npm >= 11 —
+          # v0.2.0-alpha.1 publishes under "alpha", releases under "latest".
+          TAG=latest
+          if [[ "$VERSION" == *-* ]]; then
+            TAG=$(echo "${VERSION#v}" | sed -E 's/^[^-]+-([a-zA-Z]+).*/\1/')
+          fi
+          npm publish --workspace ramphastos-client --workspace ramphastos-react --access public --provenance --tag "$TAG"
