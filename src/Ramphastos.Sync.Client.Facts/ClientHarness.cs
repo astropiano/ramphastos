@@ -74,3 +74,50 @@ public sealed class ClientHarness : IAsyncDisposable
         await Server.DisposeAsync();
     }
 }
+
+/// <summary>Store wrapper that dies on the Nth cursor write — simulates a
+/// kill between the page-commit's two store writes.</summary>
+public sealed class FaultingStore(ISyncStore inner) : ISyncStore
+{
+    /// <summary>1-based cursor write that throws; -1 disables.</summary>
+    public int KillOnCursorWrite { get; set; } = -1;
+    private int _cursorWrites;
+
+    private void GuardCursorWrite()
+    {
+        if (++_cursorWrites == KillOnCursorWrite)
+            throw new InvalidOperationException("simulated kill mid-commit");
+    }
+
+    public Task<ClientReplica?> GetReplicaAsync(string aggregate, CancellationToken ct = default) =>
+        inner.GetReplicaAsync(aggregate, ct);
+    public Task<List<ClientReplica>> GetReplicasAsync(CancellationToken ct = default) =>
+        inner.GetReplicasAsync(ct);
+    public Task PutReplicaAsync(ClientReplica replica, CancellationToken ct = default) =>
+        inner.PutReplicaAsync(replica, ct);
+    public Task DeleteReplicaAsync(string aggregate, CancellationToken ct = default) =>
+        inner.DeleteReplicaAsync(aggregate, ct);
+    public Task<ClientOutboxOp> EnqueueAsync(ClientOutboxOp op, CancellationToken ct = default) =>
+        inner.EnqueueAsync(op, ct);
+    public Task<List<ClientOutboxOp>> OutboxAsync(CancellationToken ct = default) =>
+        inner.OutboxAsync(ct);
+    public Task RemoveFromOutboxAsync(string opId, CancellationToken ct = default) =>
+        inner.RemoveFromOutboxAsync(opId, ct);
+    public Task<long> GetCursorAsync(CancellationToken ct = default) =>
+        inner.GetCursorAsync(ct);
+    public Task SetCursorAsync(long seq, int profileVersion, CancellationToken ct = default)
+    { GuardCursorWrite(); return inner.SetCursorAsync(seq, profileVersion, ct); }
+    public Task ResyncFromAsync(long seq, CancellationToken ct = default)
+    { GuardCursorWrite(); return inner.ResyncFromAsync(seq, ct); }
+    public Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default) =>
+        inner.GetProfileAsync(ct);
+    public Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default) =>
+        inner.SetProfileAsync(version, scopes, ct);
+    public Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default) =>
+        inner.AddConflictAsync(conflict, ct);
+    public Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>
+        inner.GetConflictsAsync(ct);
+    public Task<bool> ResolveConflictAsync(string opId, string outcome, string? reason,
+        string? serverId, CancellationToken ct = default) =>
+        inner.ResolveConflictAsync(opId, outcome, reason, serverId, ct);
+}
