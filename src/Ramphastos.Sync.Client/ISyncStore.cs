@@ -1,0 +1,140 @@
+using Microsoft.EntityFrameworkCore;
+
+namespace Ramphastos.Sync.Client;
+
+/// <summary>
+/// The client's local storage boundary — EF Core over SQLite/SQLCipher on
+/// sidecar and embedded hosts; browser hosts may implement it over
+/// IndexedDB/OPFS in a WASM build. All methods are self-committing.
+/// </summary>
+public interface ISyncStore
+{
+    // Replicas — server-known base documents.
+    Task<ClientReplica?> GetReplicaAsync(string aggregate, CancellationToken ct = default);
+    Task<List<ClientReplica>> GetReplicasAsync(CancellationToken ct = default);
+    Task PutReplicaAsync(ClientReplica replica, CancellationToken ct = default);
+    Task DeleteReplicaAsync(string aggregate, CancellationToken ct = default);
+
+    // Outbox — FIFO diff stacks, exactly-once per op_id.
+    Task<ClientOutboxOp> EnqueueAsync(ClientOutboxOp op, CancellationToken ct = default);
+    Task<List<ClientOutboxOp>> OutboxAsync(CancellationToken ct = default);
+    Task RemoveFromOutboxAsync(string opId, CancellationToken ct = default);
+
+    // Sync state — journal cursor + profile.
+    Task<long> GetCursorAsync(CancellationToken ct = default);
+    Task SetCursorAsync(long seq, int profileVersion, CancellationToken ct = default);
+    Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default);
+    Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default);
+
+    // Conflict queue.
+    Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default);
+    Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default);
+}
+
+/// <summary>EF Core implementation over any relational provider (SQLite first).</summary>
+public sealed class EfSyncStore(DbContext db) : ISyncStore
+{
+    private DbSet<ClientReplica> Replicas => db.Set<ClientReplica>();
+    private DbSet<ClientOutboxOp> Outbox => db.Set<ClientOutboxOp>();
+    private DbSet<ClientSyncState> State => db.Set<ClientSyncState>();
+    private DbSet<ClientConflict> Conflicts => db.Set<ClientConflict>();
+
+    public Task<ClientReplica?> GetReplicaAsync(string aggregate, CancellationToken ct = default) =>
+        Replicas.FindAsync([aggregate], ct).AsTask();
+
+    public Task<List<ClientReplica>> GetReplicasAsync(CancellationToken ct = default) =>
+        Replicas.OrderBy(r => r.Aggregate).ToListAsync(ct);
+
+    public async Task PutReplicaAsync(ClientReplica replica, CancellationToken ct = default)
+    {
+        replica.Updated = DateTimeOffset.UtcNow;
+        var tracked = Replicas.Local.FirstOrDefault(r => r.Aggregate == replica.Aggregate);
+        if (tracked is null)
+        {
+            var existing = await Replicas.FindAsync([replica.Aggregate], ct);
+            if (existing is null) { Replicas.Add(replica); }
+            else db.Entry(existing).CurrentValues.SetValues(replica);
+        }
+        else db.Entry(tracked).CurrentValues.SetValues(replica);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task DeleteReplicaAsync(string aggregate, CancellationToken ct = default)
+    {
+        if (await Replicas.FindAsync([aggregate], ct) is { } r)
+        {
+            Replicas.Remove(r);
+            await db.SaveChangesAsync(ct);
+        }
+    }
+
+    public async Task<ClientOutboxOp> EnqueueAsync(ClientOutboxOp op, CancellationToken ct = default)
+    {
+        op.Queued = DateTimeOffset.UtcNow;
+        Outbox.Add(op);
+        await db.SaveChangesAsync(ct);
+        return op;
+    }
+
+    public Task<List<ClientOutboxOp>> OutboxAsync(CancellationToken ct = default) =>
+        Outbox.OrderBy(o => o.Seq).ToListAsync(ct);
+
+    public async Task RemoveFromOutboxAsync(string opId, CancellationToken ct = default)
+    {
+        var rows = await Outbox.Where(o => o.OpId == opId).ToListAsync(ct);
+        if (rows.Count > 0)
+        {
+            Outbox.RemoveRange(rows);
+            await db.SaveChangesAsync(ct);
+        }
+    }
+
+    public async Task<long> GetCursorAsync(CancellationToken ct = default) =>
+        (await GetStateAsync(ct)).CursorSeq;
+
+    public async Task SetCursorAsync(long seq, int profileVersion, CancellationToken ct = default)
+    {
+        var state = await GetStateAsync(ct);
+        if (seq > state.CursorSeq) state.CursorSeq = seq;
+        state.ProfileVersion = profileVersion;
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default)
+    {
+        var state = await GetStateAsync(ct);
+        var scopes = System.Text.Json.JsonSerializer
+            .Deserialize<string[]>(state.Scopes) ?? [];
+        return (state.ProfileVersion, [.. scopes]);
+    }
+
+    public async Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default)
+    {
+        var state = await GetStateAsync(ct);
+        state.ProfileVersion = version;
+        state.Scopes = System.Text.Json.JsonSerializer.Serialize(scopes.OrderBy(s => s));
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default)
+    {
+        conflict.Created = DateTimeOffset.UtcNow;
+        Conflicts.Add(conflict);
+        await db.SaveChangesAsync(ct);
+    }
+
+    public Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>
+        Conflicts.OrderByDescending(c => c.Created).ToListAsync(ct);
+
+    private async Task<ClientSyncState> GetStateAsync(CancellationToken ct)
+    {
+        var state = await State.FindAsync(["default"], ct);
+        if (state is null)
+        {
+            state = new ClientSyncState();
+            State.Add(state);
+            await db.SaveChangesAsync(ct);
+        }
+        return state;
+    }
+}

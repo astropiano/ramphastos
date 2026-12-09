@@ -64,6 +64,8 @@ public sealed record PageOp
     public required string Agg { get; init; }
     public long Seq { get; init; }
     public required List<PatchOp> Diff { get; init; }
+    /// <summary>Scope tag of the journal row — clients need it for revoke→purge.</summary>
+    public string? Scope { get; init; }
 }
 
 /// <summary>

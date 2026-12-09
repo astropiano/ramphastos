@@ -1,0 +1,250 @@
+using FluentAssertions;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Ramphastos.Patch;
+using Ramphastos.Sync.Core;
+using Ramphastos.Sync.Protocol;
+using Ramphastos.Sync.Server;
+using Xunit;
+
+namespace Ramphastos.Sync.Client.Facts;
+
+/// <summary>
+/// Client engine facts — outbox/pending/page-apply/conflicts — wired against a
+/// real Sync.Server through the loopback transport (full client↔server
+/// round-trip). Client store runs on SQLite in-memory.
+/// </summary>
+public class SqliteSyncClientFacts : IAsyncLifetime
+{
+    private SqliteConnection? _serverConn;
+    private SqliteConnection? _clientConn;
+
+    public Task InitializeAsync()
+    {
+        _serverConn = new SqliteConnection("Data Source=:memory:");
+        _clientConn = new SqliteConnection("Data Source=:memory:");
+        _serverConn.Open();
+        _clientConn.Open();
+        return Task.CompletedTask;
+    }
+
+    private ClientHarness CreateHost() => ClientHarness.Create(
+        o => o.UseSqlite(_serverConn!),
+        o => o.UseSqlite(_clientConn!));
+
+    public async Task DisposeAsync()
+    {
+        if (_clientConn is not null) await _clientConn.DisposeAsync();
+        if (_serverConn is not null) await _serverConn.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Mutate_enqueues_diff_and_marks_view_pending()
+    {
+        await using var h = CreateHost();
+        var agg = new AggregateKey($"wo/{Guid.NewGuid()}");
+
+        var op = await h.Client.MutateAsync(agg,
+            d => { d["title"] = "draft"; d["qty"] = 2; return d; });
+
+        op.Should().NotBeNull();
+        op!.OpId.Should().StartWith("c-");
+        op.BaseSeq.Should().Be(0);
+        h.ClientDb.Outbox.Should().ContainSingle();
+
+        var view = await h.Client.GetAsync(agg);
+        view.Pending.Should().BeTrue();
+        view.PendingPaths.Should().Contain(KeyedPath.Parse("/title"));
+        view.Doc["title"]!.GetValue<string>().Should().Be("draft");
+    }
+
+    [Fact]
+    public async Task Mutate_composes_on_top_of_pending()
+    {
+        await using var h = CreateHost();
+        var agg = new AggregateKey($"wo/{Guid.NewGuid()}");
+        await h.Client.MutateAsync(agg, d => { d["qty"] = 1; return d; });
+        await h.Client.MutateAsync(agg, d => { d["qty"] = 5; return d; });
+
+        h.ClientDb.Outbox.Should().HaveCount(2);
+        var view = await h.Client.GetAsync(agg);
+        view.Doc["qty"]!.GetValue<int>().Should().Be(5,
+            "the second mutate sees the first pending diff");
+    }
+
+    [Fact]
+    public async Task Pull_applies_page_and_advances_cursor()
+    {
+        await using var h = CreateHost();
+        var wo = await h.SeedServer("seeded");
+
+        var page = await h.Client.PullAsync();
+
+        page.Last.Should().BeTrue();
+        var view = await h.Client.GetAsync(new AggregateKey($"wo/{wo.Id}"));
+        view.Doc["title"]!.GetValue<string>().Should().Be("seeded");
+        view.BaseSeq.Should().Be(1);
+        (await h.Store.GetCursorAsync()).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Profile_bump_updates_scopes()
+    {
+        await using var h = CreateHost();
+        await h.SeedServer(dept: "a");
+        await h.Client.PullAsync();
+
+        // Server-side profile change → page emits profile-bump before data ops.
+        h.S.Profiles.Profile = new SyncProfile(2,
+            new HashSet<string> { "dept/a", "dept/x" }, FieldWhitelist.All);
+        await h.Client.PullAsync();
+
+        var (version, scopes) = await h.Store.GetProfileAsync();
+        version.Should().Be(2);
+        scopes.Should().BeEquivalentTo("dept/a", "dept/x");
+    }
+
+    [Fact]
+    public async Task Revoke_purges_scope_and_moves_pending_to_conflicts()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        var wo = await h.SeedServer("scoped", dept: "a");
+        await h.Client.PullAsync();
+        var agg = new AggregateKey($"wo/{wo.Id}");
+        (await h.Client.GetAsync(agg)).Scope.Should().Be("dept/a");
+
+        await h.Client.MutateAsync(agg, d => { d["title"] = "local-wip"; return d; });
+
+        h.S.Capture.PostCapability(new Ramphastos.Sync.Protocol.CapabilityOp
+        {
+            Op = CapabilityOpKind.Revoke, Scope = "dept/a",
+        });
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAsync();
+
+        (await h.Store.GetReplicaAsync(agg.Value)).Should().BeNull(
+            "revoked scopes are purged");
+        h.ClientDb.Outbox.Should().BeEmpty();
+        var conflict = h.ClientDb.Conflicts.Should().ContainSingle().Subject;
+        conflict.State.Should().Be(ClientConflictStates.Revoked);
+        conflict.OpId.Should().StartWith("c-");
+    }
+
+    [Fact]
+    public async Task Inbound_collision_lands_in_conflict_queue()
+    {
+        await using var h = CreateHost();
+        var wo = await h.SeedServer("v1");
+        var agg = new AggregateKey($"wo/{wo.Id}");
+        await h.Client.PullAsync();
+        await h.Client.MutateAsync(agg, d => { d["title"] = "local"; return d; });
+
+        // Server-side edit to the same field while the client was offline.
+        wo.Title = "server";
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAsync();
+
+        var conflict = h.ClientDb.Conflicts.Should().ContainSingle().Subject;
+        conflict.State.Should().Be(ClientConflictStates.InboundCollision);
+        h.ClientDb.Outbox.Should().BeEmpty("the doomed pending op left the outbox");
+        var view = await h.Client.GetAsync(agg);
+        view.Doc["title"]!.GetValue<string>().Should().Be("server");
+        view.BaseSeq.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Push_drains_outbox_exactly_once_per_op_id()
+    {
+        await using var h = CreateHost();
+        var wo = await h.SeedServer("base");
+        var agg = new AggregateKey($"wo/{wo.Id}");
+        await h.Client.PullAsync();
+        var op = await h.Client.MutateAsync(agg, d => { d["qty"] = 9; return d; });
+
+        var result = await h.Client.PushAsync();
+
+        result.Acks.Should().Equal(op!.OpId);
+        h.ClientDb.Outbox.Should().BeEmpty();
+        var row = h.S.Db.Journal.OrderBy(j => j.Seq).Last();
+        row.OpId.Should().Be(op.OpId);
+
+        // Retry semantics: pushing again sends nothing new.
+        var second = await h.Client.PushAsync();
+        second.Acks.Should().BeEmpty();
+        h.S.Db.Journal.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task Push_conflict_moves_to_queue_with_both_diffs()
+    {
+        await using var h = CreateHost();
+        var wo = await h.SeedServer("v1");
+        var agg = new AggregateKey($"wo/{wo.Id}");
+        await h.Client.PullAsync();
+        await h.Client.MutateAsync(agg, d => { d["title"] = "local"; return d; });
+
+        wo.Title = "server";
+        await h.S.Db.SaveChangesAsync();
+        var result = await h.Client.PushAsync();
+
+        result.Conflicts.Should().ContainSingle();
+        h.ClientDb.Outbox.Should().BeEmpty();
+        var conflict = h.ClientDb.Conflicts.Should().ContainSingle().Subject;
+        conflict.State.Should().Be(ClientConflictStates.Conflicted);
+        conflict.ClientDiff.Should().Contain("local");
+        conflict.ServerDiff.Should().Contain("server");
+    }
+
+    [Fact]
+    public async Task Full_roundtrip_client_change_reaches_server()
+    {
+        await using var h = CreateHost();
+        var wo = await h.SeedServer("origin");
+        var agg = new AggregateKey($"wo/{wo.Id}");
+
+        await h.Client.SyncAsync();
+        await h.Client.MutateAsync(agg, d => { d["qty"] = 42; return d; });
+        await h.Client.SyncAsync();
+
+        var serverDoc = await h.ServerReplay(agg.Value);
+        serverDoc["qty"]!.GetValue<int>().Should().Be(42);
+        var view = await h.Client.GetAsync(agg);
+        view.Doc["qty"]!.GetValue<int>().Should().Be(42);
+        view.BaseSeq.Should().Be(2, "the pushed op echoed back through the journal");
+        h.ClientDb.Outbox.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Outbox_drains_in_fifo_order()
+    {
+        await using var h = CreateHost();
+        var a = new AggregateKey($"wo/{Guid.NewGuid()}");
+        var b = new AggregateKey($"wo/{Guid.NewGuid()}");
+        await h.Client.MutateAsync(a, d => { d["title"] = "first"; return d; });
+        await h.Client.MutateAsync(b, d => { d["title"] = "second"; return d; });
+
+        await h.Client.PushAsync();
+
+        var rows = h.S.Db.Journal.OrderBy(j => j.Seq).ToList();
+        rows.Select(r => r.Aggregate).Should().Equal(a.Value, b.Value);
+        rows.Select(r => r.OpId).Should().OnlyHaveUniqueItems();
+    }
+
+    [Fact]
+    public async Task Tombstone_removes_replica()
+    {
+        await using var h = CreateHost();
+        var wo = await h.SeedServer("doomed");
+        await h.Client.PullAsync();
+        var agg = $"wo/{wo.Id}";
+        (await h.Store.GetReplicaAsync(agg)).Should().NotBeNull();
+
+        h.S.Db.Orders.Remove(wo);
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAsync();
+
+        (await h.Store.GetReplicaAsync(agg)).Should().BeNull();
+    }
+}

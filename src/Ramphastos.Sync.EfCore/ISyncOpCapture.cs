@@ -51,7 +51,8 @@ public sealed class SyncOpCapture : ISyncOpCapture
     public string? OpId { get; private set; }
     public JsonNode? GroupMeta { get; private set; }
     /// <summary>When set, the interceptor skips ChangeTracker-derived rows —
-    /// push intake journals posted op diffs only, never domain echoes.</summary>
+    /// push intake journals posted op diffs only, never domain echoes.
+    /// A mode flag, not per-save state — cleared by the caller, not Drain.</summary>
     public bool SuppressEntityRows { get; set; }
     public List<SyncPendingOp> Pending { get; } = [];
 
@@ -78,6 +79,5 @@ public sealed class SyncOpCapture : ISyncOpCapture
         GroupId = null;
         GroupMeta = null;
         OpId = null;
-        SuppressEntityRows = false;
     }
 }

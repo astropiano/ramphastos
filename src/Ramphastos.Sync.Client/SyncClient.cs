@@ -1,0 +1,254 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Ramphastos.Patch;
+using Ramphastos.Sync.Core;
+using Ramphastos.Sync.Protocol;
+
+namespace Ramphastos.Sync.Client;
+
+/// <summary>
+/// Merged read model: the aggregate's server-known base plus every local
+/// pending diff applied on top — with the paths still awaiting ack so the UI
+/// can render provenance.
+/// </summary>
+public sealed record MergedView(
+    JsonObject Doc, long BaseSeq, bool Pending,
+    IReadOnlySet<PathKey> PendingPaths, string? Scope);
+
+/// <summary>
+/// The durable-sync client engine: local mutations record FIFO outbox diffs
+/// and apply optimistically; pull applies capability ops before data ops and
+/// advances the cursor; push drains the outbox exactly-once per op_id.
+/// Path collisions between inbound ops and pending diffs — and server-side
+/// conflicts — land in the conflict queue; nothing is silently dropped.
+/// </summary>
+public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
+{
+    /// <summary>Device identity sent on every pull/push.</summary>
+    public required string Device { get; init; }
+
+    /// <summary>Base + pending view of one aggregate.</summary>
+    public async Task<MergedView> GetAsync(AggregateKey aggregate, CancellationToken ct = default)
+    {
+        var replica = await store.GetReplicaAsync(aggregate.Value, ct);
+        var pending = await PendingForAsync(aggregate.Value, ct);
+        var doc = ReplicaDoc(replica);
+        var touched = new HashSet<PathKey>();
+        foreach (var op in pending)
+        {
+            var ops = Deserialize(op.Diff);
+            foreach (var o in ops) JsonPatchApplier.Apply(doc, o);
+            touched.UnionWith(DiffIntersection.Touched(ops));
+        }
+        return new(doc, replica?.BaseSeq ?? 0, pending.Count > 0, touched, replica?.Scope);
+    }
+
+    /// <summary>Merged views of every replica on this store.</summary>
+    public async Task<List<MergedView>> GetAllAsync(CancellationToken ct = default)
+    {
+        var views = new List<MergedView>();
+        foreach (var r in await store.GetReplicasAsync(ct))
+            views.Add(await GetAsync(new AggregateKey(r.Aggregate), ct));
+        return views;
+    }
+
+    /// <summary>
+    /// Local write: <paramref name="mutate"/> receives the merged document and
+    /// returns the desired state (or null for no-op). The net diff is queued —
+    /// the merged view shows it immediately with pending markers.
+    /// </summary>
+    public async Task<ClientOutboxOp?> MutateAsync(AggregateKey aggregate,
+        Func<JsonObject, JsonNode?> mutate, string? groupId = null,
+        CancellationToken ct = default)
+    {
+        var view = await GetAsync(aggregate, ct);
+        var after = mutate((JsonObject)view.Doc.DeepClone());
+        if (after is null) return null;
+        var diff = JsonDiffer.Diff(view.Doc, after);
+        if (diff.Length == 0) return null;
+        var op = new ClientOutboxOp
+        {
+            OpId = $"c-{Guid.NewGuid():N}",
+            Aggregate = aggregate.Value,
+            BaseSeq = view.BaseSeq,
+            GroupId = groupId,
+            Diff = Serialize(diff),
+        };
+        return await store.EnqueueAsync(op, ct);
+    }
+
+    /// <summary>
+    /// Pull one page and apply it: capability ops first (grant/revoke/
+    /// profile-bump — revoke purges), then data ops onto replica bases.
+    /// Inbound diffs colliding with pending local ops move those ops to the
+    /// conflict queue. Loop until <c>Last</c> to drain the journal.
+    /// </summary>
+    public async Task<SyncPageMessage> PullAsync(CancellationToken ct = default)
+    {
+        var (version, _) = await store.GetProfileAsync(ct);
+        var page = await transport.PullAsync(new SyncPullMessage
+        {
+            Device = Device,
+            Profile = version,
+            Cursor = await store.GetCursorAsync(ct),
+        }, ct);
+        await ApplyPageAsync(page, ct);
+        return page;
+    }
+
+    /// <summary>Pull until the journal is drained.</summary>
+    public async Task PullAllAsync(CancellationToken ct = default)
+    {
+        while (!(await PullAsync(ct)).Last) { }
+    }
+
+    /// <summary>
+    /// Drain the outbox in FIFO order — exactly-once per op_id. Acks dequeue;
+    /// conflicts move to the queue with both diffs verbatim.
+    /// </summary>
+    public async Task<SyncResultMessage> PushAsync(CancellationToken ct = default)
+    {
+        var outbox = await store.OutboxAsync(ct);
+        if (outbox.Count == 0) return new SyncResultMessage();
+        var result = await transport.PushAsync(new SyncPushMessage
+        {
+            Device = Device,
+            Ops = outbox.Select(o => new PushOp
+            {
+                Id = o.OpId,
+                Agg = o.Aggregate,
+                Base = o.BaseSeq,
+                Group = o.GroupId,
+                Diff = [.. Deserialize(o.Diff)],
+            }).ToList(),
+        }, ct);
+
+        foreach (var ack in result.Acks)
+            await store.RemoveFromOutboxAsync(ack, ct);
+        foreach (var c in result.Conflicts)
+        {
+            await store.AddConflictAsync(new ClientConflict
+            {
+                OpId = c.Op,
+                Aggregate = c.Agg,
+                ClientDiff = Serialize(c.OurDiff ?? []),
+                ServerDiff = Serialize(c.TheirDiff ?? []),
+                State = ClientConflictStates.Conflicted,
+            }, ct);
+            await store.RemoveFromOutboxAsync(c.Op, ct);
+        }
+        return result;
+    }
+
+    /// <summary>Push pending work, then pull to converge.</summary>
+    public async Task SyncAsync(CancellationToken ct = default)
+    {
+        await PushAsync(ct);
+        await PullAllAsync(ct);
+    }
+
+    /// <summary>The client-visible conflict queue.</summary>
+    public Task<List<ClientConflict>> ConflictsAsync(CancellationToken ct = default) =>
+        store.GetConflictsAsync(ct);
+
+    private async Task ApplyPageAsync(SyncPageMessage page, CancellationToken ct)
+    {
+        foreach (var cap in page.Capability)
+            await ApplyCapabilityAsync(cap, ct);
+        foreach (var op in page.Ops)
+            await ApplyDataOpAsync(op, ct);
+        await store.SetCursorAsync(page.To, page.Profile, ct);
+    }
+
+    private async Task ApplyCapabilityAsync(CapabilityOp cap, CancellationToken ct)
+    {
+        var (version, scopes) = await store.GetProfileAsync(ct);
+        switch (cap.Op)
+        {
+            case CapabilityOpKind.ProfileBump:
+                var bumped = cap.Meta?["scopes"]?.AsArray()
+                    .Select(n => n!.GetValue<string>()) ?? [];
+                await store.SetProfileAsync(
+                    cap.Meta?["version"]?.GetValue<int>() ?? version, bumped, ct);
+                break;
+            case CapabilityOpKind.Grant:
+                scopes.Add(cap.Scope);
+                await store.SetProfileAsync(version, scopes, ct);
+                break;
+            case CapabilityOpKind.Revoke:
+                scopes.Remove(cap.Scope);
+                await store.SetProfileAsync(version, scopes, ct);
+                await PurgeScopeAsync(cap.Scope, ct);
+                break;
+        }
+    }
+
+    /// <summary>Revoke → purge: drop every replica in the scope and move its
+    /// pending ops to the conflict queue — never silently dropped.</summary>
+    private async Task PurgeScopeAsync(string scope, CancellationToken ct)
+    {
+        var purged = (await store.GetReplicasAsync(ct))
+            .Where(r => r.Scope == scope).Select(r => r.Aggregate).ToHashSet();
+        foreach (var aggregate in purged)
+            await store.DeleteReplicaAsync(aggregate, ct);
+        foreach (var op in (await store.OutboxAsync(ct)).Where(o => purged.Contains(o.Aggregate)))
+        {
+            await store.AddConflictAsync(new ClientConflict
+            {
+                OpId = op.OpId,
+                Aggregate = op.Aggregate,
+                ClientDiff = op.Diff,
+                State = ClientConflictStates.Revoked,
+                Reason = $"scope '{scope}' revoked",
+            }, ct);
+            await store.RemoveFromOutboxAsync(op.OpId, ct);
+        }
+    }
+
+    private async Task ApplyDataOpAsync(PageOp op, CancellationToken ct)
+    {
+        // Pre-detect: pending local ops colliding with the inbound diff are
+        // doomed — queue them now rather than spending a push round-trip.
+        foreach (var pending in await PendingForAsync(op.Agg, ct))
+        {
+            if (!DiffIntersection.Overlaps(Deserialize(pending.Diff), op.Diff))
+                continue;
+            await store.AddConflictAsync(new ClientConflict
+            {
+                OpId = pending.OpId,
+                Aggregate = pending.Aggregate,
+                ClientDiff = pending.Diff,
+                ServerDiff = Serialize(op.Diff),
+                State = ClientConflictStates.InboundCollision,
+            }, ct);
+            await store.RemoveFromOutboxAsync(pending.OpId, ct);
+        }
+
+        if (op.Diff is [{ Op: PatchOp.Remove, Path: "" or "/" }])
+        {
+            await store.DeleteReplicaAsync(op.Agg, ct);
+            return;
+        }
+
+        var replica = await store.GetReplicaAsync(op.Agg, ct)
+            ?? new ClientReplica { Aggregate = op.Agg, Doc = "{}" };
+        var doc = (JsonObject)JsonNode.Parse(replica.Doc)!;
+        foreach (var o in op.Diff) JsonPatchApplier.Apply(doc, o);
+        replica.Doc = doc.ToJsonString();
+        replica.BaseSeq = op.Seq;
+        replica.Scope = op.Scope;
+        await store.PutReplicaAsync(replica, ct);
+    }
+
+    private async Task<List<ClientOutboxOp>> PendingForAsync(string aggregate, CancellationToken ct) =>
+        (await store.OutboxAsync(ct)).Where(o => o.Aggregate == aggregate).ToList();
+
+    private static JsonObject ReplicaDoc(ClientReplica? replica) =>
+        replica is null ? [] : (JsonObject)JsonNode.Parse(replica.Doc)!;
+
+    private static PatchOp[] Deserialize(string diff) =>
+        JsonSerializer.Deserialize<PatchOp[]>(diff, SyncMessageSerializer.Options)!;
+
+    private static string Serialize(IReadOnlyList<PatchOp> ops) =>
+        JsonSerializer.Serialize(ops, SyncMessageSerializer.Options);
+}
