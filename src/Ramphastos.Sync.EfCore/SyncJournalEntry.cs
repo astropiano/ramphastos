@@ -2,6 +2,13 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Ramphastos.Sync.EfCore;
 
+/// <summary>Journal row kinds — capability rows are delivered ahead of data rows.</summary>
+public static class SyncJournalKind
+{
+    public const string Data = "data";
+    public const string Capability = "capability";
+}
+
 /// <summary>
 /// One row of the append-only per-tenant sync journal. <see cref="Seq"/> is the
 /// global ordering; <see cref="AggregateSeq"/> versions a single aggregate.
@@ -15,6 +22,10 @@ public sealed class SyncJournalEntry
     /// <summary>Type-scoped aggregate identity, e.g. "wo/9f3e".</summary>
     public required string Aggregate { get; set; }
     public long AggregateSeq { get; set; }
+    /// <summary><see cref="SyncJournalKind"/> — data or capability.</summary>
+    public string Kind { get; set; } = SyncJournalKind.Data;
+    /// <summary>Scope tag for delivery-time profile filtering; null = all profiles.</summary>
+    public string? Scope { get; set; }
     /// <summary>Client op id for push idempotency; null for server-side capture.</summary>
     public string? OpId { get; set; }
     /// <summary>Atomic group marker — ops sharing it apply all-or-nothing.</summary>
@@ -40,6 +51,8 @@ public static class SyncJournalModelExtensions
             e.Property(x => x.Aggregate).IsRequired();
             e.Property(x => x.Diff).IsRequired();
             e.HasIndex(x => new { x.Tenant, x.Aggregate, x.AggregateSeq });
+            e.HasIndex(x => new { x.Tenant, x.Seq });
+            e.HasIndex(x => x.OpId);
         });
         return modelBuilder;
     }

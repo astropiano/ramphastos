@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Ramphastos.Patch;
 using Ramphastos.Sync.Core;
+using Ramphastos.Sync.Protocol;
 
 namespace Ramphastos.Sync.EfCore;
 
@@ -25,21 +26,33 @@ public interface ISyncOpCapture
     /// this scope with <paramref name="groupId"/> — the atomic group.</summary>
     void BeginGroup(string groupId, JsonNode? meta = null);
 
+    /// <summary>Mark every journal row produced by the next SaveChanges with
+    /// the client op's id — push idempotency rides on it.</summary>
+    void BeginOp(string opId);
+
     /// <summary>Post a semantic journal op: an explicit diff for
     /// <paramref name="aggregate"/> written as a journal row on SaveChanges.</summary>
     void Post(AggregateKey aggregate, IReadOnlyList<PatchOp> diff,
         JsonNode? meta = null, string? opId = null);
+
+    /// <summary>Post a capability op (grant/revoke/profile-bump) — journaled
+    /// as a capability row, always delivered ahead of data rows.</summary>
+    void PostCapability(CapabilityOp op);
 }
 
 /// <summary>A posted semantic op awaiting SaveChanges.</summary>
 public sealed record SyncPendingOp(AggregateKey Aggregate, IReadOnlyList<PatchOp> Diff,
-    JsonNode? Meta, string? OpId);
+    JsonNode? Meta, string? OpId, string? Scope, string Kind);
 
 /// <summary>Scoped ambient capture, drained by the SaveChanges interceptor.</summary>
 public sealed class SyncOpCapture : ISyncOpCapture
 {
     public string? GroupId { get; private set; }
+    public string? OpId { get; private set; }
     public JsonNode? GroupMeta { get; private set; }
+    /// <summary>When set, the interceptor skips ChangeTracker-derived rows —
+    /// push intake journals posted op diffs only, never domain echoes.</summary>
+    public bool SuppressEntityRows { get; set; }
     public List<SyncPendingOp> Pending { get; } = [];
 
     public void BeginGroup(string groupId, JsonNode? meta = null)
@@ -48,14 +61,23 @@ public sealed class SyncOpCapture : ISyncOpCapture
         GroupMeta = meta;
     }
 
+    public void BeginOp(string opId) => OpId = opId;
+
     public void Post(AggregateKey aggregate, IReadOnlyList<PatchOp> diff,
         JsonNode? meta = null, string? opId = null) =>
-        Pending.Add(new SyncPendingOp(aggregate, diff, meta, opId));
+        Pending.Add(new SyncPendingOp(aggregate, diff, meta, opId, null, SyncJournalKind.Data));
+
+    public void PostCapability(CapabilityOp op) =>
+        Pending.Add(new SyncPendingOp(new AggregateKey($"cap/{Guid.NewGuid():N}"), [],
+            System.Text.Json.JsonSerializer.SerializeToNode(op, SyncMessageSerializer.Options),
+            null, op.Scope, SyncJournalKind.Capability));
 
     internal void Drain()
     {
         Pending.Clear();
         GroupId = null;
         GroupMeta = null;
+        OpId = null;
+        SuppressEntityRows = false;
     }
 }
