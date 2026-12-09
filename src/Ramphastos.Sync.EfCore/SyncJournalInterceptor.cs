@@ -52,12 +52,14 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
 
     private async Task WriteJournal(DbContext ctx, bool asyncQuery, CancellationToken ct)
     {
-        var jobs = ctx.ChangeTracker.Entries()
-            .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted)
-            .Select(e => (Entry: e, Projection: _projections.GetValueOrDefault(e.Entity.GetType())))
-            .Where(x => x.Projection is not null)
-            .ToList();
         var capture = _services?.GetService<SyncOpCapture>();
+        var jobs = capture?.SuppressEntityRows == true
+            ? []
+            : ctx.ChangeTracker.Entries()
+                .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+                .Select(e => (Entry: e, Projection: _projections.GetValueOrDefault(e.Entity.GetType())))
+                .Where(x => x.Projection is not null)
+                .ToList();
         var pending = capture is null ? [] : capture.Pending.ToList();
         if (jobs.Count == 0 && pending.Count == 0) return;
 
@@ -95,14 +97,18 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                         : [new PatchOp { Op = PatchOp.Replace, Path = "", Value = after }];
                 if (diff.Length == 0) continue;
             }
-            journal.Add(Row(aggregate, diff, tombstone, null, null));
+            journal.Add(Row(aggregate, diff, tombstone, null, null,
+                SyncJournalKind.Data, projection!.ScopeOf(entry.Entity)));
         }
         foreach (var op in pending)
-            journal.Add(Row(op.Aggregate, op.Diff, tombstone: false, op.OpId, op.Meta));
+            journal.Add(Row(op.Aggregate, op.Diff,
+                tombstone: op.Diff is [{ Op: PatchOp.Remove, Path: "" or "/" }],
+                op.OpId, op.Meta, op.Kind, op.Scope));
         capture?.Drain();
 
         SyncJournalEntry Row(Ramphastos.Sync.Core.AggregateKey aggregate,
-            IReadOnlyList<PatchOp> ops, bool tombstone, string? opId, JsonNode? meta)
+            IReadOnlyList<PatchOp> ops, bool tombstone, string? opId, JsonNode? meta,
+            string kind, string? scope)
         {
             var key = aggregate.Value;
             var seq = next.TryGetValue(key, out var n) ? n : 1L;
@@ -112,7 +118,9 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 Tenant = tenant,
                 Aggregate = key,
                 AggregateSeq = seq,
-                OpId = opId,
+                Kind = kind,
+                Scope = scope,
+                OpId = opId ?? capture?.OpId,
                 GroupId = capture?.GroupId,
                 OpMeta = (meta ?? capture?.GroupMeta)?.ToJsonString(),
                 Diff = JsonSerializer.Serialize(ops, SyncMessageSerializer.Options),
