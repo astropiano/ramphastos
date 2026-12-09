@@ -172,8 +172,11 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     {
         var dropped = new HashSet<string>();
         var resync = new Dictionary<string, long>();
+        // The durable position this pull ran from — resync floors compare
+        // against it (coverage check, not scope-set transition).
+        var cursor = await store.GetCursorAsync(ct);
         foreach (var cap in page.Capability)
-            await ApplyCapabilityAsync(cap, dropped, resync, ct);
+            await ApplyCapabilityAsync(cap, dropped, resync, cursor, ct);
 
         // A scope rewinding below this page's window re-delivers its rows from
         // the root add — mid-history diffs in the page would apply onto a
@@ -197,7 +200,8 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     }
 
     private async Task ApplyCapabilityAsync(CapabilityOp cap,
-        HashSet<string> dropped, Dictionary<string, long> resync, CancellationToken ct)
+        HashSet<string> dropped, Dictionary<string, long> resync,
+        long cursor, CancellationToken ct)
     {
         var (version, scopes) = await store.GetProfileAsync(ct);
         switch (cap.Op)
@@ -205,8 +209,15 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
             case CapabilityOpKind.ProfileBump:
                 var bumped = cap.Meta?["scopes"]?.AsArray()
                     .Select(n => n!.GetValue<string>()).ToList() ?? [];
-                foreach (var scope in bumped.Where(s => !scopes.Contains(s)))
-                    if (ResyncPoint(cap.Meta, scope) is { } from) resync[scope] = from;
+                // Resync on coverage, not transition: a kill between the
+                // durable profile write and the cursor rewind replays this
+                // op with the scope already held — without the floor check
+                // its mid-history rows would land on purged bases and strand
+                // everything below page.From. Replays terminate: post-replay
+                // the cursor sits above the bump row, which never redelivers.
+                foreach (var scope in bumped)
+                    if (ResyncPoint(cap.Meta, scope) is { } from && from < cursor)
+                        resync[scope] = from;
                 var removed = scopes.Where(s => !bumped.Contains(s)).ToList();
                 await store.SetProfileAsync(
                     cap.Meta?["version"]?.GetValue<int>() ?? version, bumped, ct);
@@ -218,15 +229,17 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
                 }
                 break;
             case CapabilityOpKind.Grant:
-                // The gain — not the op — triggers resync: a grant for a scope
-                // already held is a no-op; one for a purged (or unseen) scope
-                // replays its history from meta.from_seq.
+                // The scope-set update stays transition-scoped — a
+                // re-delivered grant is a no-op. The resync instead triggers
+                // on coverage: from_seq means "you must hold this scope's
+                // history from here" — if the cursor sits above it, rewind
+                // whether the scope was already held or not (a kill between
+                // the profile write and the first rewind leaves exactly that
+                // state on redelivery).
                 if (scopes.Add(cap.Scope))
-                {
-                    if (cap.Meta?["from_seq"]?.GetValue<long>() is { } from)
-                        resync[cap.Scope] = from;
                     await store.SetProfileAsync(version, scopes, ct);
-                }
+                if (cap.Meta?["from_seq"]?.GetValue<long>() is { } floor && floor < cursor)
+                    resync[cap.Scope] = floor;
                 break;
             case CapabilityOpKind.Revoke:
                 scopes.Remove(cap.Scope);
