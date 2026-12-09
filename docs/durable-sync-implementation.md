@@ -1,0 +1,185 @@
+# Durable Sync — implementation spec
+
+Status: spec for first implementation pass
+Branch: `feat/durable-sync` (worktree `ramphastos-feat-durable-sync`)
+Companion design: `docs/durable-sync.md`; consumer spec: `tship-planning/dev/SYNC.md`
+
+## 1. What it needs
+
+### 1.1 Build order (each step shippable, tested)
+
+| # | Package | Scope | Depends on |
+| --- | --- | --- | --- |
+| 1 | `Ramphastos.Patch` | extract `PatchOp`, `JsonPointer`, `JsonPatchApplier`, `TextDiffer` from Core/Protocol; add `KeyedPath` helpers + diffing (`JsonDiffer.Diff(a,b) → PatchOp[]`) | — |
+| 2 | `Ramphastos.Sync.Core` | `DiffComposer`, `DiffIntersection`, `ThreeWayMerge`, `ConflictRecord`, `FieldWhitelist`, atomic-group model, `DiffStack` | Patch |
+| 3 | `Ramphastos.Sync.Protocol` | envelope + message types (`sync-pull/page/push/result`, `capability`, `conflict`), versioned serializer | — |
+| 4 | `Ramphastos.Sync.EfCore` | `SaveChanges` interceptor → `ISyncProjection` → journal rows, same tx; tombstones; `ISyncOpCapture` for atomic ops | EfCore + Patch |
+| 5 | `Ramphastos.Sync.Server` | journal store (PG), profile engine (scope rules → delivery-time filter), cursor registry, intake pipeline (`ISyncIntakeHandler`), compaction | Core, Protocol, EfCore |
+| 6 | `Ramphastos.Sync.Client` | outbox, `ISyncStore` (EF+SQLCipher first; IndexedDB-WASM deferred), page apply, pending markers, conflict queue | Core, Protocol |
+| 7 | `ramphastos-sync-client` (npm) | thin TS bridge: host selection only | — |
+
+First milestone target: **1–3 + the merge engine of 2**, because correctness
+lives there and the rest is plumbing around it.
+
+### 1.2 Interfaces to lock early (frozen for the branch)
+
+```csharp
+// Ramphastos.Patch
+public static class JsonDiffer { public static PatchOp[] Diff(JsonNode before, JsonNode after); }
+public readonly record struct PathKey(string Value);            // normalized, key-addressed path
+public static class KeyedPath { /* build/parse id-keyed collection segments */ }
+
+// Ramphastos.Sync.Core
+public sealed record DiffStack(Guid OpId, AggregateKey Aggregate, long BaseSeq,
+                               IReadOnlyList<PatchOp> Ops, string? GroupId);
+public sealed record ConflictRecord(Guid Id, AggregateKey Aggregate, long BaseSeq, long CurrentSeq,
+                                    DiffStack ClientDiff, PatchOp[] ServerDiff, ConflictState State);
+
+public static class DiffComposer       { public static PatchOp[] Compose(DiffStack s); }
+public static class DiffIntersection   { public static ISet<PathKey> Touched(IReadOnlyList<PatchOp> ops);
+                                         public static bool Overlaps(IReadOnlyList<PatchOp> a, IReadOnlyList<PatchOp> b); }
+public static class ThreeWayMerge      { public static MergeResult Merge(JsonNode @base,
+                                         IReadOnlyList<PatchOp> ours, IReadOnlyList<PatchOp> theirs,
+                                         FieldWhitelist whitelist); }
+
+public sealed record FieldWhitelist(IReadOnlySet<PathKey> MergeablePaths);   // rights-aware, app-supplied
+public sealed record MergeResult(bool Auto, PatchOp[]? Merged, ConflictRecord? Conflict);
+```
+
+### 1.3 Decisions already locked (from durable-sync.md)
+
+- Key-addressed collections: DTOs serialize children as id-keyed objects;
+  positional array ops are legal but always-conflict on divergence.
+- Capability ops (`grant`/`revoke`/`profile-bump`) precede all data ops in a page.
+- Intake boundary: library owns transport/order/ledger; host app implements
+  `ISyncIntakeHandler` (rights → rules → references → version).
+- No LWW anywhere; conflict = record holding both versions (§3).
+
+## 2. What tests it needs
+
+Conventions: `*.Facts` projects, xUnit + FluentAssertions, net10. Property
+tests use **FsCheck** (xunit integration) — add to central package management.
+
+### 2.1 Property tests — `Ramphastos.Sync.Core.Facts` (the load-bearing suite)
+
+Random generators produce arbitrary `JsonNode` graphs + random `PatchOp`
+stacks (respecting the keyed-collection convention). Laws:
+
+| Law | Statement |
+| --- | --- |
+| Compose-soundness | `Apply(Compose(stack)) ≡ Apply(each op in order)` for all stacks |
+| Disjoint-commute | `Touched(a) ∩ Touched(b) = ∅` → `a∘b ≡ b∘a` |
+| Intersection-soundness | `Overlaps` true ⇔ real path collision (no false negatives) |
+| Diff-roundtrip | `Apply(a, JsonDiffer.Diff(a,b)) == b` for all (a,b) |
+| Merge-disjoint | ours∩theirs=∅ ∧ whitelisted → `Merged` applies both, `Auto=true` |
+| Merge-overlap | intersection non-empty → `Conflict` preserves **both** diffs verbatim |
+| Tombstone | delete-of-subtree → touched set covers whole subtree; merge never resurrects |
+| Atomicity | ops sharing `GroupId` produce all-ACK or all-conflict, never mixed |
+
+### 2.2 Interruption fuzz — `Ramphastos.Sync.Fuzz`
+
+Deterministic fuzz over the pull/push state machine: random disconnects
+between every step (mid-page, mid-apply, mid-push, mid-ack). Invariants:
+no partial page application, no duplicate journal entries on retry,
+cursor never advances past unapplied ops, outbox drains exactly-once
+per `op_id`.
+
+### 2.3 Integration — `Ramphastos.Sync.Server.Facts` (Testcontainers PostgreSQL)
+
+- EF interceptor writes journal rows **in the same transaction** —
+  rollback leaves no journal.
+- Pull: profile filter at delivery time; a mid-disconnect revoke shrinks
+  what the next page delivers (never leak).
+- Cursor per (tenant,user,device,profile); tenant alpha never receives
+  beta ops.
+- Push: idempotent by `op_id` (double-push → one apply); atomic groups
+  all-or-nothing; rights ops first in page ordering.
+- Tombstones propagate; deletes of unseen aggregates are no-ops.
+- Compaction: snapshot+truncate preserves pull results for all cursors ≥
+  compacted floor; cursors below floor → full re-sync (no silent gap).
+
+### 2.4 Conflict lifecycle tests (HITL, §3)
+
+- Create → claim → resolve for each mode (theirs / ours / merge).
+- `resolve` without `reason` rejected; both versions preserved in the
+  record (audit).
+- Resolution produces a journal op → losing client sees its pending op
+  transition to `resolved` with outcome + reason.
+- Re-push of a resolved `op_id` returns the resolution pointer, never a
+  second conflict.
+- Resolver rights enforced: conflict-resolve action-right required.
+
+### 2.5 Contract + soak
+
+- Protocol serialization round-trips; unknown-major rejection.
+- Soak (later, N-09.14 territory): synthetic 30-day journal, page timing,
+  memory bounds, compaction throughput.
+
+## 3. HITL conflict resolution
+
+Conflicts are a **data feature, not an error path**: first-class records
+with a lifecycle, an API, and a UI contract — resolution itself flows
+through the journal so every affected client converges.
+
+### 3.1 ConflictRecord lifecycle
+
+```
+open → claimed → resolved
+  └→ (abandoned → back to open)
+```
+
+Fields: `id, tenant, aggregate, op_id, base_seq, current_seq,
+client_diff, server_diff` (both versions verbatim — audit/N-04.5),
+`created_by (device+user), state, claimed_by, resolution{mode, merged_diff?},
+reason (mandatory), resolved_by, resolved_at, history[]`.
+
+### 3.2 Resolution modes
+
+| Mode | Effect |
+| --- | --- |
+| `theirs` | Server state stands; client's diff is recorded as declined |
+| `ours` | Client diff applied as a new journal op (re-validated through intake) |
+| `merge` | Resolver composes `merged_diff` in UI; applied as new journal op |
+
+The resolver picks fields in the UI; the **result is a new diff** — it
+rides the normal intake path (rights, rules, atomicity), never bypasses.
+
+### 3.3 Resolution is a journal op
+
+`resolve` appends a `resolution` entry to `sync_journal` in the same tx as
+the applied effect. Consequences:
+
+- The losing client receives the outcome on its next pull: its pending
+  op transitions `pending → resolved{outcome, reason}` — work is never
+  silently dropped, and *why* is visible (N-04.5).
+- Every other replica converges identically; the conflict history is
+  part of the synced record (auditable on any node).
+
+### 3.4 API surface (draft)
+
+```
+GET  /sync/conflicts?state=open&aggregate=&assignee=
+POST /sync/conflicts/{id}/claim
+POST /sync/conflicts/{id}/release
+POST /sync/conflicts/{id}/resolve {mode, mergedDiff?, reason}
+GET  /sync/conflicts/{id}          → record + base/ours/theirs for the diff view
+```
+
+### 3.5 UI contract (handoff to tship-app / Workflow-Designer)
+
+- **Conflict inbox**: filterable list (state, aggregate type, assignee,
+  age). Bulk view over per-aggregate conflicts.
+- **Three-pane diff**: base | ours | theirs, field-level; merge mode lets
+  the resolver pick per-path → produces `merged_diff`.
+- **Mandatory reason** + immutable history view.
+- Resolver rights: `conflict-resolve` action-right on the aggregate's
+  scope, assignable via the Berechtigungsdesigner; claiming is optional
+  (self-assign for traceability).
+- Notifications: conflict creation notifies the losing op's owner +
+  resolver queue; resolution notifies the original author.
+
+## 4. Non-goals for this branch
+
+- Push-notifications / live channel (`Ramphastos.Sync.Live`).
+- Board-server replica (variant D) — mirror-session groundwork exists.
+- Browser WASM host (`ISyncStore` over IndexedDB) — deferred option.
