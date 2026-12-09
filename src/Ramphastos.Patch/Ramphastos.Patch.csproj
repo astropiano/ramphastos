@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Shared patch layer for Ramphastos: RFC 6902 patch ops, JSON Pointer helpers, JsonNode patch application, diff_match_patch text sync, and structural diffing. No project dependencies.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="DiffMatchPatch" />
+  </ItemGroup>
+
+</Project>

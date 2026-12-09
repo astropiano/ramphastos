@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using Ramphastos.Protocol;
+using Ramphastos.Patch;
 
 namespace Ramphastos.Core;
 
