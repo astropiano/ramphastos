@@ -1,0 +1,119 @@
+using System.Text.Json.Nodes;
+using Ramphastos.Patch;
+
+namespace Ramphastos.Sync.Protocol;
+
+public static class SyncProtocolConstants
+{
+    /// <summary>Protocol major version. Peers reject unknown majors.</summary>
+    public const int Version = 1;
+}
+
+public static class SyncMessageType
+{
+    public const string Pull = "sync-pull";
+    public const string Page = "sync-page";
+    public const string Push = "sync-push";
+    public const string Result = "sync-result";
+}
+
+public static class CapabilityOpKind
+{
+    public const string Grant = "grant";
+    public const string Revoke = "revoke";
+    public const string ProfileBump = "profile-bump";
+}
+
+/// <summary>
+/// Base envelope for all durable-sync wire messages. Same versioning style as
+/// the session protocol: every message carries a major version.
+/// </summary>
+public abstract record SyncMessage
+{
+    public int V { get; init; } = SyncProtocolConstants.Version;
+    public abstract string Type { get; }
+}
+
+/// <summary>Page-size caps a client is willing to accept.</summary>
+public sealed record SyncLimits(int Ops, int Bytes);
+
+/// <summary>Client → server: resume pull from a cursor within a profile.</summary>
+public sealed record SyncPullMessage : SyncMessage
+{
+    public override string Type => SyncMessageType.Pull;
+    public required string Device { get; init; }
+    public int Profile { get; init; }
+    public long Cursor { get; init; }
+    public SyncLimits? Limits { get; init; }
+}
+
+/// <summary>
+/// Rights op delivered ahead of data ops: grant, revoke, or profile-bump.
+/// Scope addressing is app-defined (e.g. "obj/4412").
+/// </summary>
+public sealed record CapabilityOp
+{
+    public required string Op { get; init; }
+    public required string Scope { get; init; }
+    public JsonNode? Meta { get; init; }
+}
+
+/// <summary>One aggregate's diff inside a page; seq is the aggregate's own sequence.</summary>
+public sealed record PageOp
+{
+    public required string Agg { get; init; }
+    public long Seq { get; init; }
+    public required List<PatchOp> Diff { get; init; }
+}
+
+/// <summary>
+/// Server → client: a page of journal entries. <see cref="Capability"/> is
+/// always serialized before <see cref="Ops"/>.
+/// </summary>
+public sealed record SyncPageMessage : SyncMessage
+{
+    public override string Type => SyncMessageType.Page;
+    public int Profile { get; init; }
+    public long From { get; init; }
+    public long To { get; init; }
+    public bool Last { get; init; }
+    public List<CapabilityOp> Capability { get; init; } = [];
+    public List<PageOp> Ops { get; init; } = [];
+}
+
+/// <summary>One client op: a diff stack against the aggregate's base_seq.</summary>
+public sealed record PushOp
+{
+    public required string Id { get; init; }
+    public required string Agg { get; init; }
+    public long Base { get; init; }
+    public string? Group { get; init; }
+    public required List<PatchOp> Diff { get; init; }
+}
+
+/// <summary>Client → server: drain of the outbox, in priority order.</summary>
+public sealed record SyncPushMessage : SyncMessage
+{
+    public override string Type => SyncMessageType.Push;
+    public required string Device { get; init; }
+    public List<PushOp> Ops { get; init; } = [];
+}
+
+/// <summary>A per-op conflict outcome: both diffs verbatim for the record.</summary>
+public sealed record SyncConflict
+{
+    public required string Op { get; init; }
+    public required string Agg { get; init; }
+    public long Base { get; init; }
+    public long Current { get; init; }
+    public List<PatchOp>? TheirDiff { get; init; }
+    public List<PatchOp>? OurDiff { get; init; }
+}
+
+/// <summary>Server → client: acks and conflict records for a push.</summary>
+public sealed record SyncResultMessage : SyncMessage
+{
+    public override string Type => SyncMessageType.Result;
+    public List<string> Acks { get; init; } = [];
+    public List<SyncConflict> Conflicts { get; init; } = [];
+}
