@@ -50,9 +50,33 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
         return await base.SavingChangesAsync(eventData, result, cancellationToken);
     }
 
+    public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
+    {
+        // Drain on commit, not on staging: a failed save keeps pending ops and
+        // ambient markers so a retried unit of work re-journals them whole.
+        _services?.GetService<SyncOpCapture>()?.Drain();
+        return base.SavedChanges(eventData, result);
+    }
+
+    public override async ValueTask<int> SavedChangesAsync(
+        SaveChangesCompletedEventData eventData, int result,
+        CancellationToken cancellationToken = default)
+    {
+        _services?.GetService<SyncOpCapture>()?.Drain();
+        return await base.SavedChangesAsync(eventData, result, cancellationToken);
+    }
+
     private async Task WriteJournal(DbContext ctx, bool asyncQuery, CancellationToken ct)
     {
         var capture = _services?.GetService<SyncOpCapture>();
+
+        // A retried SaveChanges re-enters with the failed attempt's rows still
+        // tracked — drop them so seqs re-seed against the committed maxima.
+        foreach (var stale in ctx.ChangeTracker.Entries<SyncJournalEntry>()
+                 .Where(e => e.State == EntityState.Added && e.Entity.InterceptorStaged)
+                 .ToList())
+            stale.State = EntityState.Detached;
+
         var jobs = capture?.SuppressEntityRows == true
             ? []
             : ctx.ChangeTracker.Entries()
@@ -104,7 +128,6 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
             journal.Add(Row(op.Aggregate, op.Diff,
                 tombstone: op.Diff is [{ Op: PatchOp.Remove, Path: "" or "/" }],
                 op.OpId, op.Meta, op.Kind, op.Scope));
-        capture?.Drain();
 
         SyncJournalEntry Row(Ramphastos.Sync.Core.AggregateKey aggregate,
             IReadOnlyList<PatchOp> ops, bool tombstone, string? opId, JsonNode? meta,
@@ -119,6 +142,7 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 Aggregate = key,
                 AggregateSeq = seq,
                 Kind = kind,
+                InterceptorStaged = true,
                 Scope = scope,
                 OpId = opId ?? capture?.OpId,
                 GroupId = capture?.GroupId,

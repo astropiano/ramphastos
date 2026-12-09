@@ -23,6 +23,10 @@ public interface ISyncStore
     // Sync state — journal cursor + profile.
     Task<long> GetCursorAsync(CancellationToken ct = default);
     Task SetCursorAsync(long seq, int profileVersion, CancellationToken ct = default);
+    /// <summary>Rewind the pull cursor below its high-watermark — a (re)gained
+    /// scope re-delivers history the filtered cursor already passed. The one
+    /// call allowed to regress the cursor.</summary>
+    Task ResyncFromAsync(long seq, CancellationToken ct = default);
     Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default);
     Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default);
 
@@ -102,6 +106,16 @@ public sealed class EfSyncStore(DbContext db) : ISyncStore
         if (seq > state.CursorSeq) state.CursorSeq = seq;
         state.ProfileVersion = profileVersion;
         await db.SaveChangesAsync(ct);
+    }
+
+    public async Task ResyncFromAsync(long seq, CancellationToken ct = default)
+    {
+        var state = await GetStateAsync(ct);
+        if (seq < state.CursorSeq)
+        {
+            state.CursorSeq = seq;
+            await db.SaveChangesAsync(ct);
+        }
     }
 
     public async Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default)

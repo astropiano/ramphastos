@@ -38,6 +38,10 @@ public sealed class SyncJournalEntry
     public bool Tombstone { get; set; }
     public string? OpMeta { get; set; }
     public DateTimeOffset Created { get; set; }
+    /// <summary>Set by <see cref="SyncJournalInterceptor"/> on rows it staged —
+    /// lets a retried SaveChanges drop its previous attempt's rows without
+    /// touching journal entries the host added itself.</summary>
+    internal bool InterceptorStaged { get; set; }
 }
 
 public static class SyncJournalModelExtensions
@@ -53,7 +57,10 @@ public static class SyncJournalModelExtensions
             e.Property(x => x.Tenant).IsRequired();
             e.Property(x => x.Aggregate).IsRequired();
             e.Property(x => x.Diff).IsRequired();
-            e.HasIndex(x => new { x.Tenant, x.Aggregate, x.AggregateSeq });
+            // Unique: replay order is defined by AggregateSeq — two writers
+            // racing the same aggregate must not journal the same seq twice.
+            // The loser fails at commit; retrying the unit of work re-seeds.
+            e.HasIndex(x => new { x.Tenant, x.Aggregate, x.AggregateSeq }).IsUnique();
             e.HasIndex(x => new { x.Tenant, x.Seq });
             e.HasIndex(x => x.OpId);
         });

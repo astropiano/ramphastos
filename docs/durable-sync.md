@@ -202,7 +202,11 @@ the conflict queue.
 // page (server → client)
 { "v":1, "type":"sync-page",
   "profile":4, "from":18422, "to":18871, "last":false,
-  "capability":[ {"op":"revoke","scope":"obj/4412"} ],
+  "capability":[ {"op":"revoke","scope":"obj/4412"},
+                 {"op":"grant","scope":"obj/77","meta":{"from_seq":18400}},
+                 {"op":"profile-bump","scope":"profile",
+                  "meta":{"version":4,"scopes":[…],
+                          "resync":{"obj/4412":18100}} } ],
   "ops":[ {"agg":"wo/9f3e","seq":55,"diff":[{PatchOp…}]} ] }
 
 // push
@@ -218,7 +222,24 @@ the conflict queue.
 ```
 
 Atomic groups are all-or-nothing in `acks`/`conflicts`. `capability` is
-always emitted before `ops` in a page.
+always emitted before `ops` in a page — and only the journal's *terminal*
+op per (scope, device-binding) delivers: a revoke superseded by a later
+grant is stale history and never reaches the client (otherwise a resync
+replay would re-purge the replicas it just rebuilt).
+
+Re-gaining a scope needs a resync point, not just the scope flag: revoke
+purges the local base, so `meta.from_seq` (on `grant`) and `meta.resync`
+(on `profile-bump`) carry one seq before the scope's first data row. A
+client whose set *gains* a scope rewinds its cursor to that floor and
+skips the page's mid-history rows for it — redelivery replays the scope
+whole. Drops work the other way: `revoke`, or a scope missing from a
+profile-bump's set, purges the scope's replicas and moves its pending ops
+to the conflict queue.
+
+Aggregate identity is append-once: a tombstone ends the incarnation.
+Aggregate ids are expected never to be reused — replay still resumes
+after the last tombstone so a reused id yields its latest incarnation
+rather than silently truncating.
 
 ## 7. Relationship to sessions
 

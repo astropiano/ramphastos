@@ -35,12 +35,24 @@ public sealed class SyncJournalStore(DbContext db)
     public Task<List<SyncJournalEntry>> DataRowsAsync(string tenant, string aggregate, CancellationToken ct) =>
         DataRowsSinceAsync(tenant, aggregate, -1, ct);
 
+    /// <summary>The aggregate's scope tag as of its latest data row —
+    /// rows since a client's base can be empty for a caught-up replica.</summary>
+    public Task<string?> LatestScopeAsync(string tenant, string aggregate, CancellationToken ct) =>
+        Journal.Where(j => j.Tenant == tenant && j.Aggregate == aggregate
+                && j.Kind == SyncJournalKind.Data)
+            .OrderByDescending(j => j.AggregateSeq)
+            .Select(j => (string?)j.Scope)
+            .FirstOrDefaultAsync(ct);
+
     public async Task<long> MaxAggregateSeqAsync(string tenant, string aggregate, CancellationToken ct) =>
         await Journal.Where(j => j.Tenant == tenant && j.Aggregate == aggregate && j.Kind == SyncJournalKind.Data)
             .Select(j => (long?)j.AggregateSeq).MaxAsync(ct) ?? 0L;
 
     /// <summary>Replay the journal for one aggregate into a document.
-    /// <paramref name="upTo"/> bounds replay at an aggregate seq (base reconstruction).</summary>
+    /// <paramref name="upTo"/> bounds replay at an aggregate seq (base reconstruction).
+    /// A tombstone ends the aggregate's incarnation: replay resumes after the
+    /// last one, so rows written under a reused id are never silently dropped
+    /// and a deleted aggregate replays to an empty document.</summary>
     public async Task<JsonObject> ReplayAsync(string tenant, string aggregate,
         long? upTo = null, CancellationToken ct = default)
     {
@@ -48,11 +60,8 @@ public sealed class SyncJournalStore(DbContext db)
                 && j.Kind == SyncJournalKind.Data && (upTo == null || j.AggregateSeq <= upTo))
             .OrderBy(j => j.AggregateSeq).ToListAsync(ct);
         var doc = new JsonObject();
-        foreach (var row in rows)
-        {
-            if (row.Tombstone) return doc;
+        foreach (var row in rows.Skip(rows.FindLastIndex(r => r.Tombstone) + 1))
             foreach (var op in DeserializeDiff(row)) JsonPatchApplier.Apply(doc, op);
-        }
         return doc;
     }
 

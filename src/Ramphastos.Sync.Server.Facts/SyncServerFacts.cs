@@ -361,6 +361,153 @@ public abstract class SyncServerFactsBase
         var stored = await s.Store.GetBlobAsync("t1", "b-1", default);
         stored!.Data.Should().Equal(hello);
     }
+
+    [SkippableFact]
+    public async Task Superseded_capability_ops_never_deliver()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        // Revoke then re-grant for the same scope while the device is offline —
+        // delivering the stale revoke would purge a resync's rebuilt replicas.
+        s.Capture.PostCapability(new CapabilityOp
+        {
+            Op = CapabilityOpKind.Revoke, Scope = "dept/a",
+        });
+        s.Capture.PostCapability(new CapabilityOp
+        {
+            Op = CapabilityOpKind.Grant, Scope = "dept/a",
+        });
+        await s.Db.SaveChangesAsync();
+
+        var page = await s.Pull.PullAsync(new SyncPullMessage { Device = "d1", Cursor = 0 });
+        page.Capability.Where(c => c.Op != CapabilityOpKind.ProfileBump)
+            .Should().ContainSingle(c => c.Op == CapabilityOpKind.Grant,
+                "only the terminal op per scope delivers");
+    }
+
+    [SkippableFact]
+    public async Task Grant_delivery_carries_scope_resync_point()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        s.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        await Seed(s, dept: "a"); // data row at seq 1
+        s.Capture.PostCapability(new CapabilityOp
+        {
+            Op = CapabilityOpKind.Grant, Scope = "dept/a",
+        });
+        await s.Db.SaveChangesAsync();
+
+        var page = await s.Pull.PullAsync(
+            new SyncPullMessage { Device = "d1", Profile = 1, Cursor = 1 });
+        var grant = page.Capability.Should()
+            .ContainSingle(c => c.Op == CapabilityOpKind.Grant).Subject;
+        grant.Meta!["from_seq"]!.GetValue<long>().Should().Be(0,
+            "one before the scope's first data row — the rewind floor");
+    }
+
+    [SkippableFact]
+    public async Task Push_into_out_of_scope_aggregate_conflicts()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        s.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/b" }, FieldWhitelist.All);
+        var wo = await Seed(s, dept: "a");
+
+        var result = await s.Intake.PushAsync(new SyncPushMessage
+        {
+            Device = "d1",
+            Ops = [Push("c-1", $"wo/{wo.Id}", 1, Replace("/title", "sneaky"))],
+        });
+
+        result.Acks.Should().BeEmpty();
+        result.Conflicts.Should().ContainSingle();
+        s.Db.Conflicts.Should().ContainSingle().Which.Reason
+            .Should().Contain("dept/a");
+        s.Db.Journal.Should().HaveCount(1, "only the seed row journaled");
+    }
+
+    [SkippableFact]
+    public async Task Accepted_push_row_keeps_the_aggregates_scope()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        s.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        var wo = await Seed(s, dept: "a");
+
+        var result = await s.Intake.PushAsync(new SyncPushMessage
+        {
+            Device = "d1",
+            Ops = [Push("c-1", $"wo/{wo.Id}", 1, Replace("/title", "client"))],
+        });
+
+        result.Acks.Should().Equal("c-1");
+        s.Db.Journal.OrderBy(j => j.Seq).Last().Scope.Should().Be("dept/a",
+            "a null scope would broadcast the row to every profile");
+    }
+
+    [SkippableFact]
+    public async Task Journal_rejects_duplicate_aggregate_seq()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        var agg = $"wo/{Guid.NewGuid()}";
+        for (var i = 0; i < 2; i++)
+            s.Db.Journal.Add(new SyncJournalEntry
+            {
+                Tenant = "t1", Aggregate = agg, AggregateSeq = 1,
+                Diff = "[]", Created = DateTimeOffset.UtcNow,
+            });
+
+        var act = () => s.Db.SaveChangesAsync();
+        await act.Should().ThrowAsync<DbUpdateException>(
+            "the unique (tenant, aggregate, aggregate_seq) index guards replay order");
+    }
+
+    [SkippableFact]
+    public async Task Replay_resumes_after_tombstone_when_id_is_reused()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        var wo = await Seed(s, "first-incarnation");
+
+        s.Db.Orders.Remove(wo);
+        await s.Db.SaveChangesAsync();               // tombstone at aggSeq 2
+        s.Db.Orders.Add(new WorkOrder { Id = wo.Id, Title = "second-incarnation" });
+        await s.Db.SaveChangesAsync();               // aggSeq 3 under the same id
+
+        var doc = await s.Store.ReplayAsync("t1", $"wo/{wo.Id}");
+        doc["title"]!.GetValue<string>().Should().Be("second-incarnation",
+            "rows after the tombstone belong to the new incarnation");
+        var @base = await s.Store.ReplayAsync("t1", $"wo/{wo.Id}", upTo: 1);
+        @base["title"]!.GetValue<string>().Should().Be("first-incarnation",
+            "bounded replay still reconstructs the earlier incarnation");
+    }
+
+    [SkippableFact]
+    public async Task Duplicate_op_ids_within_one_push_are_deduped()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        var doc = new JsonObject { ["title"] = "x" };
+
+        var result = await s.Intake.PushAsync(new SyncPushMessage
+        {
+            Device = "d1",
+            Ops =
+            [
+                Push("c-1", $"wo/{Guid.NewGuid()}", 0, AddRoot(doc)),
+                Push("c-1", $"wo/{Guid.NewGuid()}", 0, AddRoot(doc)),
+            ],
+        });
+
+        result.Acks.Should().Equal("c-1");
+        s.Db.Journal.Should().ContainSingle(
+            "the second occurrence never reaches the ledger");
+    }
 }
 
 /// <summary>Runs the suite on SQLite — always available.</summary>

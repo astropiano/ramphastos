@@ -96,10 +96,17 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
         return page;
     }
 
-    /// <summary>Pull until the journal is drained.</summary>
+    /// <summary>Pull until the journal is drained — a resyncing scope rewinds
+    /// the cursor below the page just delivered, so "last page" alone is not
+    /// the convergence test.</summary>
     public async Task PullAllAsync(CancellationToken ct = default)
     {
-        while (!(await PullAsync(ct)).Last) { }
+        SyncPageMessage page;
+        do
+        {
+            page = await PullAsync(ct);
+        }
+        while (!page.Last || await store.GetCursorAsync(ct) < page.To);
     }
 
     /// <summary>
@@ -163,35 +170,71 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
 
     private async Task ApplyPageAsync(SyncPageMessage page, CancellationToken ct)
     {
+        var dropped = new HashSet<string>();
+        var resync = new Dictionary<string, long>();
         foreach (var cap in page.Capability)
-            await ApplyCapabilityAsync(cap, ct);
+            await ApplyCapabilityAsync(cap, dropped, resync, ct);
+
+        // A scope rewinding below this page's window re-delivers its rows from
+        // the root add — mid-history diffs in the page would apply onto a
+        // purged (or never-seen) base and corrupt it.
+        var rewinding = resync.Where(kv => kv.Value < page.From)
+            .Select(kv => kv.Key).ToHashSet();
         foreach (var op in page.Ops)
+        {
+            if (op.Scope is { } scope && (dropped.Contains(scope) || rewinding.Contains(scope)))
+                continue;
             await ApplyDataOpAsync(op, ct);
+        }
         await store.SetCursorAsync(page.To, page.Profile, ct);
+        if (rewinding.Count > 0)
+            await store.ResyncFromAsync(rewinding.Select(s => resync[s]).Min(), ct);
     }
 
-    private async Task ApplyCapabilityAsync(CapabilityOp cap, CancellationToken ct)
+    private async Task ApplyCapabilityAsync(CapabilityOp cap,
+        HashSet<string> dropped, Dictionary<string, long> resync, CancellationToken ct)
     {
         var (version, scopes) = await store.GetProfileAsync(ct);
         switch (cap.Op)
         {
             case CapabilityOpKind.ProfileBump:
                 var bumped = cap.Meta?["scopes"]?.AsArray()
-                    .Select(n => n!.GetValue<string>()) ?? [];
+                    .Select(n => n!.GetValue<string>()).ToList() ?? [];
+                foreach (var scope in bumped.Where(s => !scopes.Contains(s)))
+                    if (ResyncPoint(cap.Meta, scope) is { } from) resync[scope] = from;
+                var removed = scopes.Where(s => !bumped.Contains(s)).ToList();
                 await store.SetProfileAsync(
                     cap.Meta?["version"]?.GetValue<int>() ?? version, bumped, ct);
+                // A scope the bump drops is a revoke by another door — same purge.
+                foreach (var scope in removed)
+                {
+                    dropped.Add(scope);
+                    await PurgeScopeAsync(scope, ct);
+                }
                 break;
             case CapabilityOpKind.Grant:
-                scopes.Add(cap.Scope);
-                await store.SetProfileAsync(version, scopes, ct);
+                // The gain — not the op — triggers resync: a grant for a scope
+                // already held is a no-op; one for a purged (or unseen) scope
+                // replays its history from meta.from_seq.
+                if (scopes.Add(cap.Scope))
+                {
+                    if (cap.Meta?["from_seq"]?.GetValue<long>() is { } from)
+                        resync[cap.Scope] = from;
+                    await store.SetProfileAsync(version, scopes, ct);
+                }
                 break;
             case CapabilityOpKind.Revoke:
                 scopes.Remove(cap.Scope);
                 await store.SetProfileAsync(version, scopes, ct);
+                dropped.Add(cap.Scope);
                 await PurgeScopeAsync(cap.Scope, ct);
                 break;
         }
     }
+
+    private static long? ResyncPoint(JsonNode? meta, string scope) =>
+        meta?["resync"] is JsonObject m && m.TryGetPropertyValue(scope, out var seq)
+            ? seq!.GetValue<long>() : null;
 
     /// <summary>Revoke → purge: drop every replica in the scope and move its
     /// pending ops to the conflict queue — never silently dropped.</summary>

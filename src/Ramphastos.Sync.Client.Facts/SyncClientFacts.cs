@@ -165,6 +165,72 @@ public class SqliteSyncClientFacts : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Regrant_after_revoke_resyncs_purged_scope()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        var wo = await h.SeedServer("first", dept: "a");
+        await h.Client.PullAsync();
+
+        // Revoke mid-disconnect + profile shrinks → the scope purges.
+        h.S.Capture.PostCapability(new Ramphastos.Sync.Protocol.CapabilityOp
+        {
+            Op = CapabilityOpKind.Revoke, Scope = "dept/a",
+        });
+        h.S.Profiles.Profile = new SyncProfile(2,
+            new HashSet<string> { "dept/b" }, FieldWhitelist.All);
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAsync();
+        (await h.Store.GetReplicaAsync($"wo/{wo.Id}")).Should().BeNull("revoke purges");
+
+        // While filtered: a dept/a write the cursor passes unseen, and a
+        // dept/b row that does deliver.
+        var wo2 = await h.SeedServer("window", dept: "a");
+        var woB = await h.SeedServer("other", dept: "b");
+        await h.Client.PullAsync();
+
+        // Re-grant + profile re-opens the scope.
+        h.S.Capture.PostCapability(new Ramphastos.Sync.Protocol.CapabilityOp
+        {
+            Op = CapabilityOpKind.Grant, Scope = "dept/a",
+        });
+        h.S.Profiles.Profile = new SyncProfile(3,
+            new HashSet<string> { "dept/a", "dept/b" }, FieldWhitelist.All);
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAllAsync();
+
+        (await h.Client.GetAsync(new AggregateKey($"wo/{wo.Id}")))
+            .Doc["title"]!.GetValue<string>().Should().Be("first",
+                "purged replicas rebuild from the scope's full history");
+        (await h.Client.GetAsync(new AggregateKey($"wo/{wo2.Id}")))
+            .Doc["title"]!.GetValue<string>().Should().Be("window",
+                "rows written while filtered re-deliver on resync");
+        (await h.Client.GetAsync(new AggregateKey($"wo/{woB.Id}")))
+            .Doc["title"]!.GetValue<string>().Should().Be("other");
+    }
+
+    [Fact]
+    public async Task Profile_bump_dropping_a_scope_purges_it()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(2,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        var wo = await h.SeedServer("scoped", dept: "a");
+        await h.Client.PullAsync();
+        var agg = new AggregateKey($"wo/{wo.Id}");
+        (await h.Client.GetAsync(agg)).Doc["title"]!.GetValue<string>()
+            .Should().Be("scoped");
+
+        h.S.Profiles.Profile = new SyncProfile(3,
+            new HashSet<string> { "dept/b" }, FieldWhitelist.All);
+        await h.Client.PullAsync();
+
+        (await h.Store.GetReplicaAsync(agg.Value)).Should().BeNull(
+            "a scope dropped by profile-bump purges like a revoke");
+    }
+
+    [Fact]
     public async Task Inbound_collision_lands_in_conflict_queue()
     {
         await using var h = CreateHost();

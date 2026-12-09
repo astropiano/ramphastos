@@ -31,9 +31,11 @@ public interface ISyncOpCapture
     void BeginOp(string opId);
 
     /// <summary>Post a semantic journal op: an explicit diff for
-    /// <paramref name="aggregate"/> written as a journal row on SaveChanges.</summary>
+    /// <paramref name="aggregate"/> written as a journal row on SaveChanges.
+    /// <paramref name="scope"/> overrides the row's scope tag — leave null for
+    /// the aggregate's established scope / broadcast.</summary>
     void Post(AggregateKey aggregate, IReadOnlyList<PatchOp> diff,
-        JsonNode? meta = null, string? opId = null);
+        JsonNode? meta = null, string? opId = null, string? scope = null);
 
     /// <summary>Post a capability op (grant/revoke/profile-bump) — journaled
     /// as a capability row, always delivered ahead of data rows.</summary>
@@ -70,8 +72,8 @@ public sealed class SyncOpCapture : ISyncOpCapture
     public void BeginOp(string opId) => OpId = opId;
 
     public void Post(AggregateKey aggregate, IReadOnlyList<PatchOp> diff,
-        JsonNode? meta = null, string? opId = null) =>
-        Pending.Add(new SyncPendingOp(aggregate, diff, meta, opId, null, SyncJournalKind.Data));
+        JsonNode? meta = null, string? opId = null, string? scope = null) =>
+        Pending.Add(new SyncPendingOp(aggregate, diff, meta, opId, scope, SyncJournalKind.Data));
 
     public void PostCapability(CapabilityOp op) =>
         Pending.Add(new SyncPendingOp(new AggregateKey($"cap/{Guid.NewGuid():N}"), [],
