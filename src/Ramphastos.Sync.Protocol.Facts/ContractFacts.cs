@@ -49,6 +49,61 @@ public class ContractFacts
     }
 
     [Fact]
+    public void Page_op_scope_and_resolution_round_trip()
+    {
+        var page = new SyncPageMessage
+        {
+            Profile = 2, From = 5, To = 7, Last = true,
+            Ops =
+            [
+                new PageOp
+                {
+                    Agg = "wo/9f3e", Seq = 55, Scope = "dept/a",
+                    Diff = [new PatchOp { Op = PatchOp.Replace, Path = "/title", Value = JsonValue.Create("x") }],
+                },
+                new PageOp
+                {
+                    Agg = "wo/9f3e", Seq = 56, Scope = "dept/a", Diff = [],
+                    Resolution = new SyncResolution
+                    {
+                        Op = "c-92", Conflict = "9f3e", Mode = "theirs",
+                        Reason = "server wins", By = "u2",
+                    },
+                },
+            ],
+        };
+        var back = (SyncPageMessage)RoundTrip(page);
+        back.Ops[0].Scope.Should().Be("dept/a");
+        var res = back.Ops[1].Resolution!;
+        res.Op.Should().Be("c-92");
+        res.Mode.Should().Be("theirs");
+        res.Reason.Should().Be("server wins");
+        res.By.Should().Be("u2");
+    }
+
+    [Fact]
+    public void Conflict_record_lifecycle_fields_round_trip()
+    {
+        var result = (SyncResultMessage)RoundTrip(new SyncResultMessage
+        {
+            Conflicts =
+            [
+                new SyncConflict
+                {
+                    Op = "c-92", Agg = "po/7a1", Base = 12, Current = 15,
+                    Id = "deadbeef", State = "resolved", Mode = "ours",
+                    Reason = "client was right",
+                },
+            ],
+        });
+        var c = result.Conflicts[0];
+        c.Id.Should().Be("deadbeef");
+        c.State.Should().Be("resolved");
+        c.Mode.Should().Be("ours");
+        c.Reason.Should().Be("client was right");
+    }
+
+    [Fact]
     public void Push_round_trips() =>
         RoundTrip(new SyncPushMessage
         {
