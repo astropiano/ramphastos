@@ -7,15 +7,15 @@ Date: 2026-12-08
 
 Ramphastos vNext syncs *sessions*: a server-authoritative object graph,
 replicas patched per actor turn, seq/ack resume within a retained op-log
-window. The tship use case is the sibling problem: **durable domain state**
-synced to offline clients for up to 30 days, with validated intake and
-human-resolved conflicts. This document proposes a new package family that
-generalizes the sync concept rather than bending sessions into something
-they are not.
+window. A second family of use cases shares the mechanics but not the
+semantics: **durable domain state** synced to long-disconnected offline
+clients (weeks, not seconds), with validated intake and human-resolved
+conflicts. This document proposes a new package family that generalizes
+the sync concept rather than bending sessions into something they are
+not.
 
-Reference design: `tship-planning/dev/SYNC.md` (git-style key-addressed
-diff stacks, journal + cursor + sync profile, capability ops, conflict
-records).
+Core model: git-style key-addressed diff stacks, journal + cursor +
+sync profile, capability ops, conflict records.
 
 ## 2. What changes vs. session sync
 
@@ -108,9 +108,9 @@ src/
 - `ISyncProjection` registry: entity type → DTO mapper (domain-owned).
 - `SaveChanges` interceptor drains `ChangeTracker` entries in-transaction,
   emits journal rows via the projections. Domain code stays sync-agnostic.
-- `ISyncOpCapture` for semantic ops the mapper can't infer (TankTransfer,
-  approvals): domain posts an annotated op; UoW boundary marks the group
-  atomic.
+- `ISyncOpCapture` for semantic ops the mapper can't infer (a two-sided
+  transfer, an approval): domain posts an annotated op; UoW boundary marks
+  the group atomic.
 - Deletes → tombstone entries.
 
 ### Ramphastos.Sync.Server — the authority
@@ -136,7 +136,7 @@ The correctness-critical sync logic (diff compose, intersection,
 three-way merge) must **not** be reimplemented in TypeScript — that is
 exactly the two-implementations-to-sync failure mode. Instead
 `Ramphastos.Sync.Client` is one .NET library shipped in three host
-forms (same strategy as the attribute-calc WASM build):
+forms (single implementation, universal hosts):
 
 - **Tauri sidecar** (desktop): a native process next to the app — the
   pattern this repo already references for axn-term. It owns **the
@@ -172,9 +172,8 @@ server's API operations. Consequences:
 - The "view = last synced base + local diff stack, with pending
   markers" is computed engine-side; the UI renders provenance flags,
   it doesn't compose them.
-- Rule evaluation for offline form validation runs natively on the
-  sidecar — attribute-calc→WASM stays for browser/mobile and for
-  zero-latency designer preview.
+- Host-side engines (e.g. a rules engine) can run natively on the
+  sidecar without a WASM build.
 - Topology bonus: a sidecar exposing its journal to *other* devices is
   the embryonic board server (variant D) — the §4.9 mirror model with
   the journal as authority.
@@ -239,7 +238,7 @@ its authority.
    lives or dies.
 3. `Sync.EfCore` capture + journal on Postgres; parity tests
    (interceptor ↔ journal ↔ DTO).
-4. `Sync.Server` intake + conflict records; alpha/beta tenant isolation.
+4. `Sync.Server` intake + conflict records; two-tenant isolation suite.
 5. `Ramphastos.Sync.Client` (sidecar host; mobile embed later) + TS
-   bridge; tship-app integration.
-6. Capability ops + expiry enforcement; N-09.14 hardening suite.
+   bridge; host-app integration.
+6. Capability ops + expiry enforcement; long-offline hardening suite.
