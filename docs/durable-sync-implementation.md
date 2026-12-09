@@ -2,7 +2,7 @@
 
 Status: spec for first implementation pass
 Branch: `feat/durable-sync` (worktree `ramphastos-feat-durable-sync`)
-Companion design: `docs/durable-sync.md`; consumer spec: `tship-planning/dev/SYNC.md`
+Companion design: `docs/durable-sync.md`
 
 ## 1. What it needs
 
@@ -112,7 +112,7 @@ per `op_id`.
 ### 2.5 Contract + soak
 
 - Protocol serialization round-trips; unknown-major rejection.
-- Soak (later, N-09.14 territory): synthetic 30-day journal, page timing,
+- Soak (later): synthetic 30-day journal, page timing,
   memory bounds, compaction throughput.
 
 ## 3. HITL conflict resolution
@@ -129,7 +129,7 @@ open → claimed → resolved
 ```
 
 Fields: `id, tenant, aggregate, op_id, base_seq, current_seq,
-client_diff, server_diff` (both versions verbatim — audit/N-04.5),
+client_diff, server_diff` (both versions verbatim — auditable),
 `created_by (device+user), state, claimed_by, resolution{mode, merged_diff?},
 reason (mandatory), resolved_by, resolved_at, history[]`.
 
@@ -151,7 +151,7 @@ the applied effect. Consequences:
 
 - The losing client receives the outcome on its next pull: its pending
   op transitions `pending → resolved{outcome, reason}` — work is never
-  silently dropped, and *why* is visible (N-04.5).
+  silently dropped, and *why* is visible.
 - Every other replica converges identically; the conflict history is
   part of the synced record (auditable on any node).
 
@@ -165,16 +165,16 @@ POST /sync/conflicts/{id}/resolve {mode, mergedDiff?, reason}
 GET  /sync/conflicts/{id}          → record + base/ours/theirs for the diff view
 ```
 
-### 3.5 UI contract (handoff to tship-app / Workflow-Designer)
+### 3.5 UI contract (handoff to the host application)
 
 - **Conflict inbox**: filterable list (state, aggregate type, assignee,
   age). Bulk view over per-aggregate conflicts.
 - **Three-pane diff**: base | ours | theirs, field-level; merge mode lets
   the resolver pick per-path → produces `merged_diff`.
 - **Mandatory reason** + immutable history view.
-- Resolver rights: `conflict-resolve` action-right on the aggregate's
-  scope, assignable via the Berechtigungsdesigner; claiming is optional
-  (self-assign for traceability).
+- Resolver rights: a `conflict-resolve` action-right on the aggregate's
+  scope, granted through the host app's permission system; claiming is
+  optional (self-assign for traceability).
 - Notifications: conflict creation notifies the losing op's owner +
   resolver queue; resolution notifies the original author.
 
