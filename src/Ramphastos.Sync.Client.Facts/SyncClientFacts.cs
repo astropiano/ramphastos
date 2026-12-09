@@ -278,6 +278,60 @@ public class SqliteSyncClientFacts : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Kill_before_resync_retriggers_on_redelivery()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        var wo = await h.SeedServer("first", dept: "a");
+        await h.Client.PullAsync();
+
+        // Revoke mid-disconnect → purge; filtered writes the cursor passes.
+        h.S.Capture.PostCapability(new Ramphastos.Sync.Protocol.CapabilityOp
+        {
+            Op = CapabilityOpKind.Revoke, Scope = "dept/a",
+        });
+        h.S.Profiles.Profile = new SyncProfile(2,
+            new HashSet<string> { "dept/b" }, FieldWhitelist.All);
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAsync();
+        var wo2 = await h.SeedServer("window", dept: "a");
+        await h.Client.PullAsync();
+
+        // A dept/a row that lands INSIDE the resync page (above cursor) —
+        // under a transition-only trigger its mid-history diff would apply
+        // onto the purged base on redelivery.
+        var wo3 = await h.SeedServer("late", dept: "a");
+        h.S.Capture.PostCapability(new Ramphastos.Sync.Protocol.CapabilityOp
+        {
+            Op = CapabilityOpKind.Grant, Scope = "dept/a",
+        });
+        h.S.Profiles.Profile = new SyncProfile(3,
+            new HashSet<string> { "dept/a", "dept/b" }, FieldWhitelist.All);
+        await h.S.Db.SaveChangesAsync();
+        var cursorBefore = await h.Store.GetCursorAsync();
+
+        // Kill the rewind write itself: scope stays durably held, the resync
+        // intent was in-memory — the redelivered grant must re-fire it.
+        var fault = new FaultingStore(h.Store) { KillOnCursorWrite = 1 };
+        var killed = new SyncClient(fault, new LoopbackTransport(h.S)) { Device = "dev-1" };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => killed.PullAsync());
+        (await h.Store.GetCursorAsync()).Should().Be(cursorBefore);
+
+        fault.KillOnCursorWrite = -1;
+        await killed.PullAllAsync();
+
+        (await killed.GetAsync(new AggregateKey($"wo/{wo.Id}")))
+            .Doc["title"]!.GetValue<string>().Should().Be("first",
+                "redelivery re-fires the resync and replays from the root");
+        (await killed.GetAsync(new AggregateKey($"wo/{wo2.Id}")))
+            .Doc["title"]!.GetValue<string>().Should().Be("window");
+        (await killed.GetAsync(new AggregateKey($"wo/{wo3.Id}")))
+            .Doc["title"]!.GetValue<string>().Should().Be("late",
+                "the mid-history row in the resync page replays cleanly");
+    }
+
+    [Fact]
     public async Task Inbound_collision_lands_in_conflict_queue()
     {
         await using var h = CreateHost();

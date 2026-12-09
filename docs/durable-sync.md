@@ -229,10 +229,12 @@ replay would re-purge the replicas it just rebuilt).
 
 Re-gaining a scope needs a resync point, not just the scope flag: revoke
 purges the local base, so `meta.from_seq` (on `grant`) and `meta.resync`
-(on `profile-bump`) carry one seq before the scope's first data row. A
-client whose set *gains* a scope rewinds its cursor to that floor and
-skips the page's mid-history rows for it — redelivery replays the scope
-whole. Drops work the other way: `revoke`, or a scope missing from a
+(on `profile-bump`) carry one seq before the scope's first data row. The
+client rewinds whenever the floor sits below its durable cursor —
+coverage, not the scope-set transition: a kill between the profile write
+and the rewind leaves the scope held with intent lost, and redelivery
+must re-fire — and skips the page's mid-history rows for that scope;
+redelivery replays the scope whole. Drops work the other way: `revoke`, or a scope missing from a
 profile-bump's set, purges the scope's replicas and moves its pending ops
 to the conflict queue.
 
