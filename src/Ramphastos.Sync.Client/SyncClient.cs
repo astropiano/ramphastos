@@ -217,6 +217,13 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
 
     private async Task ApplyDataOpAsync(PageOp op, CancellationToken ct)
     {
+        var replica = await store.GetReplicaAsync(op.Agg, ct);
+        // Idempotent delivery: a kill mid-page leaves applied ops under an
+        // unadvanced cursor — re-delivered ops must not re-apply (a second
+        // remove of the same member would throw, a second add would corrupt)
+        // nor doom pending ops via the collision check.
+        if (replica is not null && op.Seq <= replica.BaseSeq) return;
+
         // Resolution marker: the losing op's queued conflict gets its outcome.
         if (op.Resolution is { } res)
         {
@@ -247,8 +254,7 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
             return;
         }
 
-        var replica = await store.GetReplicaAsync(op.Agg, ct)
-            ?? new ClientReplica { Aggregate = op.Agg, Doc = "{}" };
+        replica ??= new ClientReplica { Aggregate = op.Agg, Doc = "{}" };
         var doc = (JsonObject)JsonNode.Parse(replica.Doc)!;
         foreach (var o in op.Diff) JsonPatchApplier.Apply(doc, o);
         replica.Doc = doc.ToJsonString();
