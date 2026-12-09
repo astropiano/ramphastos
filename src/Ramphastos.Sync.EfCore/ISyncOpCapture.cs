@@ -33,7 +33,10 @@ public interface ISyncOpCapture
     /// <summary>Post a semantic journal op: an explicit diff for
     /// <paramref name="aggregate"/> written as a journal row on SaveChanges.
     /// <paramref name="scope"/> overrides the row's scope tag — leave null for
-    /// the aggregate's established scope / broadcast.</summary>
+    /// the aggregate's established scope / broadcast. WARNING: for an
+    /// aggregate the journal has never seen, null IS broadcast — every
+    /// replica in the tenant receives the row. Hosts must derive and pass
+    /// the scope on creates.</summary>
     void Post(AggregateKey aggregate, IReadOnlyList<PatchOp> diff,
         JsonNode? meta = null, string? opId = null, string? scope = null);
 

@@ -25,8 +25,11 @@ public abstract record IntakeVerdict
     private IntakeVerdict() { }
 
     /// <summary>Op accepted; <paramref name="EffectiveDiff"/> overrides the
-    /// journaled diff when the app canonicalizes ops.</summary>
-    public sealed record Accept(IReadOnlyList<PatchOp>? EffectiveDiff = null) : IntakeVerdict;
+    /// journaled diff when the app canonicalizes ops. <paramref name="Scope"/>
+    /// tags the journaled row — REQUIRED for aggregates the journal has never
+    /// seen: an untagged create broadcasts tenant-wide to every replica.</summary>
+    public sealed record Accept(IReadOnlyList<PatchOp>? EffectiveDiff = null,
+        string? Scope = null) : IntakeVerdict;
 
     /// <summary>Op rejected — recorded as a conflict with
     /// <paramref name="Reason"/>; aborts the op's group.</summary>

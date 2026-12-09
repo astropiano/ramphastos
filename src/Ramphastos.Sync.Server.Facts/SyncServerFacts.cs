@@ -450,6 +450,49 @@ public abstract class SyncServerFactsBase
     }
 
     [SkippableFact]
+    public async Task Create_tagged_through_the_verdict_scope_journals_it()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        s.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        // The host derives the new aggregate's scope and returns it on Accept.
+        s.Handler.On = _ => new IntakeVerdict.Accept(Scope: "dept/a");
+        var agg = $"wo/{Guid.NewGuid()}";
+
+        var result = await s.Intake.PushAsync(new SyncPushMessage
+        {
+            Device = "d1",
+            Ops = [Push("c-1", agg, 0, AddRoot(new JsonObject { ["title"] = "new" }))],
+        });
+
+        result.Acks.Should().Equal("c-1");
+        s.Db.Journal.Should().ContainSingle().Which.Scope.Should().Be("dept/a",
+            "a create has no journal scope to inherit — null would broadcast");
+    }
+
+    [SkippableFact]
+    public async Task Create_into_a_scope_the_profile_may_not_write_conflicts()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        s.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        s.Handler.On = _ => new IntakeVerdict.Accept(Scope: "dept/b");
+        var agg = $"wo/{Guid.NewGuid()}";
+
+        var result = await s.Intake.PushAsync(new SyncPushMessage
+        {
+            Device = "d1",
+            Ops = [Push("c-1", agg, 0, AddRoot(new JsonObject { ["title"] = "new" }))],
+        });
+
+        result.Acks.Should().BeEmpty();
+        result.Conflicts.Should().ContainSingle();
+        s.Db.Journal.Should().BeEmpty("the rejected create journals nothing");
+    }
+
+    [SkippableFact]
     public async Task Journal_rejects_duplicate_aggregate_seq()
     {
         await using var h = CreateHost();

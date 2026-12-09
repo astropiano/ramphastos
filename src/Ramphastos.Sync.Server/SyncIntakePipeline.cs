@@ -91,7 +91,7 @@ public sealed class SyncIntakePipeline(
             }
 
             if (conflicts.Count == 0)
-                await ValidateAsync(evals, conflicts, push.Device, ct);
+                await ValidateAsync(evals, conflicts, profile, push.Device, ct);
 
             if (conflicts.Count > 0)
             {
@@ -130,9 +130,12 @@ public sealed class SyncIntakePipeline(
     }
 
     /// <summary>App validation — handlers stage domain effects; a reject aborts
-    /// the unit (staged state is discarded by the caller).</summary>
+    /// the unit (staged state is discarded by the caller). An accept may declare
+    /// the row's scope — the channel hosts tag creates through, since a new
+    /// aggregate has no journal scope to inherit and an untagged row
+    /// broadcasts tenant-wide.</summary>
     private async Task ValidateAsync(List<Eval> evals, List<SyncConflictEntry> conflicts,
-        string device, CancellationToken ct)
+        SyncProfile profile, string device, CancellationToken ct)
     {
         for (var i = 0; i < evals.Count; i++)
         {
@@ -141,13 +144,24 @@ public sealed class SyncIntakePipeline(
                 identity.Tenant, identity.User, device, e.Op, e.Diff,
                 e.Base, e.Current, Db, capture), ct);
             if (verdict is IntakeVerdict.Reject r)
+            {
                 conflicts.Add(ConflictFor(e.Op, e.ServerDiff, r.Reason, e.CurrentSeq,
                     device, e.Scope));
-            else
-                evals[i] = e with
-                {
-                    Diff = (verdict as IntakeVerdict.Accept)?.EffectiveDiff?.ToArray() ?? e.Diff,
-                };
+                continue;
+            }
+            var accept = verdict as IntakeVerdict.Accept;
+            var scope = accept?.Scope ?? e.Scope;
+            evals[i] = e with
+            {
+                Diff = accept?.EffectiveDiff?.ToArray() ?? e.Diff,
+                Scope = scope,
+            };
+            // A verdict-tagged scope re-checks the write gate — creating into
+            // a scope the profile may not write conflicts like any other push.
+            if (scope != e.Scope && !profile.MayWrite(scope))
+                conflicts.Add(ConflictFor(e.Op, e.ServerDiff,
+                    $"profile has no write right for scope '{scope}'",
+                    e.CurrentSeq, device, scope));
         }
     }
 

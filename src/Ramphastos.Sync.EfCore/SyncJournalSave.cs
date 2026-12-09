@@ -38,13 +38,18 @@ public static class SyncJournalSave
 
     /// <summary>Provider-agnostic sniff: a unique-constraint failure naming
     /// the sync_journal table (SQLite "UNIQUE constraint failed", Npgsql
-    /// 23505, SqlServer 2601/2627).</summary>
+    /// 23505, SqlServer 2601/2627). Typed provider fields are checked by
+    /// reflection first — message text can be localized.</summary>
     private static bool IsJournalSeqConflict(DbUpdateException e)
     {
         for (Exception? x = e; x is not null; x = x.InnerException)
         {
             var msg = x.Message;
             if (!msg.Contains("sync_journal")) continue;
+            var type = x.GetType();
+            if (type.GetProperty("SqlState")?.GetValue(x) is "23505") return true;
+            if (type.GetProperty("Number")?.GetValue(x) is int n && n is 2601 or 2627)
+                return true;
             if (msg.Contains("unique", StringComparison.OrdinalIgnoreCase)
                 || msg.Contains("duplicate", StringComparison.OrdinalIgnoreCase)
                 || msg.Contains("23505") || msg.Contains("2601") || msg.Contains("2627"))

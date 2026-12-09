@@ -231,6 +231,53 @@ public class SqliteSyncClientFacts : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Resync_floor_commits_before_page_position()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        await h.SeedServer("first", dept: "a");
+        await h.Client.PullAsync();
+
+        // Revoke mid-disconnect → purge; a filtered write the cursor passes.
+        h.S.Capture.PostCapability(new Ramphastos.Sync.Protocol.CapabilityOp
+        {
+            Op = CapabilityOpKind.Revoke, Scope = "dept/a",
+        });
+        h.S.Profiles.Profile = new SyncProfile(2,
+            new HashSet<string> { "dept/b" }, FieldWhitelist.All);
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAsync();
+        var wo2 = await h.SeedServer("window", dept: "a");
+        await h.Client.PullAsync();
+
+        // Re-grant — the resync page. Kill on the second cursor write: the
+        // window between advancing past the page and landing the rewind.
+        h.S.Capture.PostCapability(new Ramphastos.Sync.Protocol.CapabilityOp
+        {
+            Op = CapabilityOpKind.Grant, Scope = "dept/a",
+        });
+        h.S.Profiles.Profile = new SyncProfile(3,
+            new HashSet<string> { "dept/a", "dept/b" }, FieldWhitelist.All);
+        await h.S.Db.SaveChangesAsync();
+        var pageTop = h.S.Db.Journal.Max(j => j.Seq);
+
+        var fault = new FaultingStore(h.Store) { KillOnCursorWrite = 2 };
+        var killed = new SyncClient(fault, new LoopbackTransport(h.S)) { Device = "dev-1" };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => killed.PullAsync());
+
+        (await h.Store.GetCursorAsync()).Should().BeLessThan(pageTop,
+            "the resync floor commits first — a mid-commit kill must not "
+            + "strand the skipped rows above the cursor");
+
+        fault.KillOnCursorWrite = -1;
+        await killed.PullAllAsync();
+        (await killed.GetAsync(new AggregateKey($"wo/{wo2.Id}")))
+            .Doc["title"]!.GetValue<string>().Should().Be("window",
+                "the rewound pull replays the scope from its first row");
+    }
+
+    [Fact]
     public async Task Inbound_collision_lands_in_conflict_queue()
     {
         await using var h = CreateHost();

@@ -186,9 +186,14 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
                 continue;
             await ApplyDataOpAsync(op, ct);
         }
-        await store.SetCursorAsync(page.To, page.Profile, ct);
-        if (rewinding.Count > 0)
-            await store.ResyncFromAsync(rewinding.Select(s => resync[s]).Min(), ct);
+        // Cursor commit: regress to the resync floor FIRST, then advance —
+        // a kill between the two store writes must leave the cursor at (or
+        // below) the floor so redelivery replays the skipped rows. Committing
+        // page.To first would strand the skipped mid-history rows above the
+        // cursor for good. SetCursorAsync only advances, so the floor sticks.
+        var floor = rewinding.Count > 0 ? rewinding.Min(s => resync[s]) : page.To;
+        await store.ResyncFromAsync(floor, ct);
+        await store.SetCursorAsync(floor, page.Profile, ct);
     }
 
     private async Task ApplyCapabilityAsync(CapabilityOp cap,

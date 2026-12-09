@@ -236,6 +236,17 @@ whole. Drops work the other way: `revoke`, or a scope missing from a
 profile-bump's set, purges the scope's replicas and moves its pending ops
 to the conflict queue.
 
+An expired grant delivers nothing — including as the terminal op: the
+superseded revoke stays suppressed, so the client keeps whatever it last
+knew (a profile-bump's scope set is authoritative and resolves it either
+way). Lapsed rights are re-issued as a new capability op, not extended.
+
+A pushed create has no journal scope to inherit: the intake handler
+declares the row's scope on `Accept` (derived from the diff or domain
+state) and the declared scope re-checks `MayWrite`. An untagged create
+journals `scope=null` — which broadcasts to every replica in the tenant.
+Hosts with scoped data must tag every created aggregate.
+
 Aggregate identity is append-once: a tombstone ends the incarnation.
 Aggregate ids are expected never to be reused — replay still resumes
 after the last tombstone so a reused id yields its latest incarnation

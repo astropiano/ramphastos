@@ -61,7 +61,10 @@ public sealed record MergeResult(bool Auto, PatchOp[]? Merged, ConflictRecord? C
 - Write-scope is gated by the profile: `SyncProfile.MayWrite` defaults to
   `Sees` (write what you can see); hosts narrow via `WriteGuard`. New
   (unscoped) aggregates are writable by every profile — scope assignment
-  on creation is host domain logic in the intake handler.
+  on creation is host domain logic: the intake handler returns it on
+  `IntakeVerdict.Accept.Scope` and the declared scope re-checks `MayWrite`.
+  An untagged create broadcasts `scope=null` tenant-wide — hosts with
+  scoped data must tag every created aggregate.
 - Journal `(tenant, aggregate, aggregate_seq)` is a UNIQUE index — the
   seq allocator races under concurrent writers by design; the loser fails
   at commit and must retry the unit of work
@@ -197,3 +200,7 @@ GET  /sync/conflicts/{id}          → record + base/ours/theirs for the diff vi
 - Push-notifications / live channel (`Ramphastos.Sync.Live`).
 - Board-server replica (variant D) — mirror-session groundwork exists.
 - Browser WASM host (`ISyncStore` over IndexedDB) — deferred option.
+- Scale hardening: `ReplayAsync` is O(journal length) per op view and
+  `TerminalCapabilityAsync` scans all capability rows for the page's
+  scopes — snapshot/checkpoint materialization and bounded scans are
+  roadmap work before production scale.
