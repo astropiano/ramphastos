@@ -38,6 +38,11 @@ public interface ISyncOpCapture
     /// <summary>Post a capability op (grant/revoke/profile-bump) — journaled
     /// as a capability row, always delivered ahead of data rows.</summary>
     void PostCapability(CapabilityOp op);
+
+    /// <summary>Post a conflict-resolution marker — journaled as a resolution
+    /// row on <paramref name="aggregate"/> so the losing replica's pull turns
+    /// its pending op into a resolved outcome.</summary>
+    void PostResolution(AggregateKey aggregate, JsonNode meta, string? scope = null);
 }
 
 /// <summary>A posted semantic op awaiting SaveChanges.</summary>
@@ -72,6 +77,9 @@ public sealed class SyncOpCapture : ISyncOpCapture
         Pending.Add(new SyncPendingOp(new AggregateKey($"cap/{Guid.NewGuid():N}"), [],
             System.Text.Json.JsonSerializer.SerializeToNode(op, SyncMessageSerializer.Options),
             null, op.Scope, SyncJournalKind.Capability));
+
+    public void PostResolution(AggregateKey aggregate, JsonNode meta, string? scope = null) =>
+        Pending.Add(new SyncPendingOp(aggregate, [], meta, null, scope, SyncJournalKind.Resolution));
 
     internal void Drain()
     {

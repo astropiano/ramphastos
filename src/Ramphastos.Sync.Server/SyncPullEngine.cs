@@ -40,13 +40,18 @@ public sealed class SyncPullEngine(
                 },
             });
 
-        var ops = page.Where(r => r.Kind == SyncJournalKind.Data && profile.Sees(r.Scope))
+        var ops = page.Where(r => r.Kind is SyncJournalKind.Data or SyncJournalKind.Resolution
+                && profile.Sees(r.Scope))
             .Select(r => new PageOp
             {
                 Agg = r.Aggregate,
                 Seq = r.AggregateSeq,
                 Diff = SyncJournalStore.DeserializeDiff(r).ToList(),
                 Scope = r.Scope,
+                Resolution = r.Kind == SyncJournalKind.Resolution
+                    ? JsonSerializer.Deserialize<SyncResolution>(r.OpMeta ?? "{}",
+                        SyncMessageSerializer.Options)
+                    : null,
             }).ToList();
 
         var to = page.Count > 0 ? page[^1].Seq : pull.Cursor;

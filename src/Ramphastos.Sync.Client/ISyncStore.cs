@@ -29,6 +29,10 @@ public interface ISyncStore
     // Conflict queue.
     Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default);
     Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default);
+    /// <summary>Transition a queued conflict to resolved{outcome, reason} —
+    /// true when a matching entry existed.</summary>
+    Task<bool> ResolveConflictAsync(string opId, string outcome, string? reason,
+        string? serverId, CancellationToken ct = default);
 }
 
 /// <summary>EF Core implementation over any relational provider (SQLite first).</summary>
@@ -123,8 +127,22 @@ public sealed class EfSyncStore(DbContext db) : ISyncStore
         await db.SaveChangesAsync(ct);
     }
 
-    public Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>
-        Conflicts.OrderByDescending(c => c.Created).ToListAsync(ct);
+    public async Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>
+        [.. (await Conflicts.ToListAsync(ct)).OrderByDescending(c => c.Created)];
+
+    public async Task<bool> ResolveConflictAsync(string opId, string outcome,
+        string? reason, string? serverId, CancellationToken ct = default)
+    {
+        var entry = (await Conflicts.Where(c => c.OpId == opId).ToListAsync(ct))
+            .OrderByDescending(c => c.Created).FirstOrDefault();
+        if (entry is null) return false;
+        entry.State = ClientConflictStates.Resolved;
+        entry.Outcome = outcome;
+        entry.Reason = reason;
+        entry.ServerId = serverId ?? entry.ServerId;
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
 
     private async Task<ClientSyncState> GetStateAsync(CancellationToken ct)
     {

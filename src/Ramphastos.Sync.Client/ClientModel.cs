@@ -63,6 +63,10 @@ public sealed class ClientConflict
     public string? ServerDiff { get; set; }
     public required string State { get; set; }
     public string? Reason { get; set; }
+    /// <summary>Once resolved: theirs | ours | merge.</summary>
+    public string? Outcome { get; set; }
+    /// <summary>Server-side conflict record id, when known.</summary>
+    public string? ServerId { get; set; }
     public DateTimeOffset Created { get; set; }
 }
 

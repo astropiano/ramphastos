@@ -68,6 +68,47 @@ public static class SyncEndpoints
                 ? Results.Ok(new { aggregate, seq })
                 : Results.NotFound());
 
+        // HITL conflict lifecycle (DS5): inbox, three-pane view, claim/release/resolve.
+        g.MapGet("/conflicts", async ([FromQuery] string? state,
+            [FromQuery] string? aggregate, [FromQuery] string? assignee,
+            SyncConflictService svc, CancellationToken ct) =>
+            Results.Ok(await svc.ListAsync(state, aggregate, assignee, ct)));
+
+        g.MapGet("/conflicts/{id:guid}", async (Guid id, SyncConflictService svc,
+            CancellationToken ct) => await Conflict(svc, () => svc.GetAsync(id, ct)));
+
+        g.MapPost("/conflicts/{id:guid}/claim", async (Guid id, SyncConflictService svc,
+            CancellationToken ct) => await Conflict(svc, () => svc.ClaimAsync(id, ct)));
+
+        g.MapPost("/conflicts/{id:guid}/release", async (Guid id, SyncConflictService svc,
+            CancellationToken ct) => await Conflict(svc, () => svc.ReleaseAsync(id, ct)));
+
+        g.MapPost("/conflicts/{id:guid}/resolve", async (Guid id,
+            ResolveRequest body, SyncConflictService svc, CancellationToken ct) =>
+            await Conflict(svc, () => svc.ResolveAsync(id, body.Mode,
+                body.MergedDiff, body.Reason, ct)));
+
         return app;
+    }
+
+    /// <summary>Resolve payload: mode (theirs|ours|merge), mergedDiff for merge,
+    /// mandatory reason.</summary>
+    public sealed record ResolveRequest(string Mode,
+        IReadOnlyList<Ramphastos.Patch.PatchOp>? MergedDiff, string? Reason);
+
+    private static async Task<IResult> Conflict<T>(SyncConflictService _,
+        Func<Task<T>> action)
+    {
+        try { return Results.Ok(await action()); }
+        catch (SyncConflictException e)
+        {
+            return e.Code switch
+            {
+                "not-found" => Results.NotFound(new { error = e.Message }),
+                "bad-request" => Results.BadRequest(new { error = e.Message }),
+                "forbidden" => Results.Json(new { error = e.Message }, statusCode: 403),
+                _ => Results.Conflict(new { error = e.Message }),
+            };
+        }
     }
 }

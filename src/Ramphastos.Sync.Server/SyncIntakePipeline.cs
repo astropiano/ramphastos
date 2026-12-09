@@ -20,7 +20,7 @@ public sealed class SyncIntakePipeline(
     private DbContext Db => store.Db;
 
     private sealed record Eval(PushOp Op, PatchOp[] ServerDiff, JsonNode Base,
-        JsonNode Current, long CurrentSeq, PatchOp[] Diff);
+        JsonNode Current, long CurrentSeq, PatchOp[] Diff, string? Scope);
 
     public async Task<SyncResultMessage> PushAsync(SyncPushMessage push, CancellationToken ct = default)
     {
@@ -65,10 +65,13 @@ public sealed class SyncIntakePipeline(
                 var merge = serverDiff.Length == 0
                     ? new MergeResult(true, null, null)
                     : ThreeWayMerge.Merge(baseDoc, op.Diff.ToArray(), serverDiff, profile.Whitelist);
+                var scope = serverRows.Count > 0 ? serverRows[^1].Scope : null;
                 if (merge.Auto)
-                    evals.Add(new(op, serverDiff, baseDoc, current, maxSeq, op.Diff.ToArray()));
+                    evals.Add(new(op, serverDiff, baseDoc, current, maxSeq,
+                        op.Diff.ToArray(), scope));
                 else
-                    conflicts.Add(ConflictFor(op, serverDiff, reason: null, maxSeq, push.Device));
+                    conflicts.Add(ConflictFor(op, serverDiff, reason: null, maxSeq,
+                        push.Device, scope));
             }
 
             if (conflicts.Count == 0)
@@ -82,7 +85,7 @@ public sealed class SyncIntakePipeline(
                 conflicts.AddRange(evals.Where(e => !already.Contains(e.Op.Id))
                     .Select(e => ConflictFor(e.Op, e.ServerDiff,
                         "group aborted — a sibling op conflicted or was rejected",
-                        e.CurrentSeq, push.Device)));
+                        e.CurrentSeq, push.Device, e.Scope)));
                 foreach (var c in conflicts)
                 {
                     store.AddConflict(c);
@@ -119,7 +122,8 @@ public sealed class SyncIntakePipeline(
                 identity.Tenant, identity.User, device, e.Op, e.Diff,
                 e.Base, e.Current, Db, capture), ct);
             if (verdict is IntakeVerdict.Reject r)
-                conflicts.Add(ConflictFor(e.Op, e.ServerDiff, r.Reason, e.CurrentSeq, device));
+                conflicts.Add(ConflictFor(e.Op, e.ServerDiff, r.Reason, e.CurrentSeq,
+                    device, e.Scope));
             else
                 evals[i] = e with
                 {
@@ -134,11 +138,12 @@ public sealed class SyncIntakePipeline(
            .GroupBy(x => x.Key, x => x.Op);
 
     private SyncConflictEntry ConflictFor(PushOp op, IReadOnlyList<PatchOp> serverDiff,
-        string? reason, long currentSeq, string device) => new()
+        string? reason, long currentSeq, string device, string? scope) => new()
         {
             Tenant = identity.Tenant,
             OpId = op.Id,
             Aggregate = op.Agg,
+            Scope = scope,
             BaseSeq = op.Base,
             CurrentSeq = currentSeq,
             ClientDiff = SyncJournalStore.SerializeDiff(op.Diff),
@@ -158,6 +163,10 @@ public sealed class SyncIntakePipeline(
             SyncMessageSerializer.Options),
         OurDiff = System.Text.Json.JsonSerializer.Deserialize<List<PatchOp>>(c.ClientDiff,
             SyncMessageSerializer.Options),
+        Id = c.Id.ToString("N"),
+        State = c.State,
+        Mode = c.ResolutionMode,
+        Reason = c.State == SyncConflictStates.Resolved ? c.Reason : null,
     };
 
     internal static bool IsWholeRemove(IReadOnlyList<PatchOp> diff) =>

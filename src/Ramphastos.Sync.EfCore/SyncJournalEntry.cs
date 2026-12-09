@@ -7,6 +7,9 @@ public static class SyncJournalKind
 {
     public const string Data = "data";
     public const string Capability = "capability";
+    /// <summary>HITL conflict-resolution marker — carries the outcome meta, no
+    /// diff payload (the applied effect, if any, is a normal data row).</summary>
+    public const string Resolution = "resolution";
 }
 
 /// <summary>

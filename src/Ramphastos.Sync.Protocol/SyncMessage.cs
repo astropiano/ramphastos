@@ -58,6 +58,19 @@ public sealed record CapabilityOp
     public JsonNode? Meta { get; init; }
 }
 
+/// <summary>Outcome marker for a resolved conflict, delivered on the aggregate.</summary>
+public sealed record SyncResolution
+{
+    /// <summary>The losing client op id.</summary>
+    public required string Op { get; init; }
+    /// <summary>The server-side conflict record id.</summary>
+    public required string Conflict { get; init; }
+    /// <summary>theirs | ours | merge</summary>
+    public required string Mode { get; init; }
+    public string? Reason { get; init; }
+    public string? By { get; init; }
+}
+
 /// <summary>One aggregate's diff inside a page; seq is the aggregate's own sequence.</summary>
 public sealed record PageOp
 {
@@ -66,6 +79,8 @@ public sealed record PageOp
     public required List<PatchOp> Diff { get; init; }
     /// <summary>Scope tag of the journal row — clients need it for revoke→purge.</summary>
     public string? Scope { get; init; }
+    /// <summary>Set on resolution-kind rows: the losing op's outcome.</summary>
+    public SyncResolution? Resolution { get; init; }
 }
 
 /// <summary>
@@ -101,7 +116,9 @@ public sealed record SyncPushMessage : SyncMessage
     public List<PushOp> Ops { get; init; } = [];
 }
 
-/// <summary>A per-op conflict outcome: both diffs verbatim for the record.</summary>
+/// <summary>A per-op conflict outcome: both diffs verbatim for the record.
+/// Re-pushing an already-recorded op returns the same record — with its
+/// resolution pointer once resolved, never a second evaluation.</summary>
 public sealed record SyncConflict
 {
     public required string Op { get; init; }
@@ -110,6 +127,14 @@ public sealed record SyncConflict
     public long Current { get; init; }
     public List<PatchOp>? TheirDiff { get; init; }
     public List<PatchOp>? OurDiff { get; init; }
+    /// <summary>Server record id — the resolution pointer.</summary>
+    public string? Id { get; init; }
+    /// <summary>Record lifecycle state (open | claimed | resolved).</summary>
+    public string? State { get; init; }
+    /// <summary>Once resolved: theirs | ours | merge.</summary>
+    public string? Mode { get; init; }
+    /// <summary>Once resolved: the resolver's mandatory reason.</summary>
+    public string? Reason { get; init; }
 }
 
 /// <summary>Server → client: acks and conflict records for a push.</summary>
