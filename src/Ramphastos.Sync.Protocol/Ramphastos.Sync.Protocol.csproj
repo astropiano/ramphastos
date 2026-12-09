@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Versioned wire contract for Ramphastos durable sync: pull/page/push/result envelopes, capability ops, and conflict payloads.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Ramphastos.Patch\Ramphastos.Patch.csproj" />
+  </ItemGroup>
+
+</Project>
