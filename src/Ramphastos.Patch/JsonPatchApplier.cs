@@ -1,7 +1,6 @@
 using System.Text.Json.Nodes;
-using Ramphastos.Protocol;
 
-namespace Ramphastos.Core;
+namespace Ramphastos.Patch;
 
 /// <summary>
 /// Applies RFC-6902-style patch ops onto a JsonNode graph — the server-side
@@ -10,12 +9,17 @@ namespace Ramphastos.Core;
 /// Malformed ops throw JsonPatchException; callers decide whether the record
 /// stays usable.
 /// </summary>
-internal static class JsonPatchApplier
+public static class JsonPatchApplier
 {
     public sealed class JsonPatchException(string path) : Exception($"Patch path broken at '{path}'");
 
     public static void Apply(JsonNode root, PatchOp op)
     {
+        if (op.Path is "" or "/")
+        {
+            ApplyAtRoot(root, op);
+            return;
+        }
         var segs = op.Path.Split('/').Skip(1).Select(JsonPointer.Unescape).ToArray();
         var parent = root as JsonNode;
         for (var i = 0; i < segs.Length - 1; i++)
@@ -65,6 +69,31 @@ internal static class JsonPatchApplier
                 Apply(root, new PatchOp { Op = PatchOp.Remove, Path = op.From! });
                 Apply(root, new PatchOp { Op = PatchOp.Add, Path = op.Path, Value = val });
                 break;
+        }
+    }
+
+    /// <summary>Whole-document op: replace the root's contents in place.</summary>
+    private static void ApplyAtRoot(JsonNode root, PatchOp op)
+    {
+        switch (op.Op)
+        {
+            case PatchOp.Add:
+            case PatchOp.Replace:
+            case PatchOp.Copy:
+                if (root is JsonObject o && op.Value is JsonObject vo)
+                {
+                    o.Clear();
+                    foreach (var kv in vo) o[kv.Key] = kv.Value?.DeepClone();
+                }
+                else if (root is JsonArray a && op.Value is JsonArray va)
+                {
+                    a.Clear();
+                    foreach (var item in va) a.Add(item?.DeepClone());
+                }
+                else throw new JsonPatchException(op.Path);
+                break;
+            default:
+                throw new JsonPatchException(op.Path);
         }
     }
 

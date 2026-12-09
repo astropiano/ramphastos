@@ -5,6 +5,7 @@ using Ramphastos.Core;
 using Ramphastos.Protocol;
 using Ramphastos.TestSdk;
 using Xunit;
+using Ramphastos.Patch;
 
 namespace Ramphastos.Core.Facts;
 

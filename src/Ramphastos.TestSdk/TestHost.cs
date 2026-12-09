@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Ramphastos.Core;
 using Ramphastos.Protocol;
+using Ramphastos.Patch;
 
 namespace Ramphastos.TestSdk;
 

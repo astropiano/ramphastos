@@ -5,6 +5,7 @@ using TotalSerializer.Configuration;
 using Ramphastos.Core;
 using Ramphastos.Protocol;
 using TotalSerializerImpl = TotalSerializer.TotalSerializer;
+using Ramphastos.Patch;
 
 namespace Ramphastos.TestSdk;
 

@@ -1,9 +1,9 @@
 using DiffMatchPatch;
 
-namespace Ramphastos.Core;
+namespace Ramphastos.Patch;
 
 /// <summary>diff_match_patch glue for [TextSync] members (§4.4 textpatch op).</summary>
-internal static class TextDiffer
+public static class TextDiffer
 {
     private static readonly diff_match_patch Dmp = new();
 

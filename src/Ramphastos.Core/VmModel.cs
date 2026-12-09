@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text.Json.Nodes;
 using Ramphastos.Protocol;
+using Ramphastos.Patch;
 
 namespace Ramphastos.Core;
 
