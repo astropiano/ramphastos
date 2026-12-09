@@ -127,14 +127,24 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
             await store.RemoveFromOutboxAsync(ack, ct);
         foreach (var c in result.Conflicts)
         {
-            await store.AddConflictAsync(new ClientConflict
+            if (c.State == ClientConflictStates.Resolved)
             {
-                OpId = c.Op,
-                Aggregate = c.Agg,
-                ClientDiff = Serialize(c.OurDiff ?? []),
-                ServerDiff = Serialize(c.TheirDiff ?? []),
-                State = ClientConflictStates.Conflicted,
-            }, ct);
+                // Re-push of an already-resolved op returns the resolution
+                // pointer — fold it into the queued entry, never re-queue.
+                await store.ResolveConflictAsync(c.Op, c.Mode ?? "?", c.Reason, c.Id, ct);
+            }
+            else
+            {
+                await store.AddConflictAsync(new ClientConflict
+                {
+                    OpId = c.Op,
+                    Aggregate = c.Agg,
+                    ClientDiff = Serialize(c.OurDiff ?? []),
+                    ServerDiff = Serialize(c.TheirDiff ?? []),
+                    State = ClientConflictStates.Conflicted,
+                    ServerId = c.Id,
+                }, ct);
+            }
             await store.RemoveFromOutboxAsync(c.Op, ct);
         }
         return result;
@@ -207,6 +217,13 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
 
     private async Task ApplyDataOpAsync(PageOp op, CancellationToken ct)
     {
+        // Resolution marker: the losing op's queued conflict gets its outcome.
+        if (op.Resolution is { } res)
+        {
+            await store.ResolveConflictAsync(res.Op, res.Mode, res.Reason, res.Conflict, ct);
+            if (op.Diff.Count == 0) return;
+        }
+
         // Pre-detect: pending local ops colliding with the inbound diff are
         // doomed — queue them now rather than spending a push round-trip.
         foreach (var pending in await PendingForAsync(op.Agg, ct))

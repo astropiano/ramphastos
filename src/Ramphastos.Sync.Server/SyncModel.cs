@@ -27,10 +27,25 @@ public static class SyncConflictStates
     public const string Abandoned = "abandoned";
 }
 
+/// <summary>Resolution modes — the losing op's fate.</summary>
+public static class SyncResolutionMode
+{
+    /// <summary>Server state stands; the client's diff is declined.</summary>
+    public const string Theirs = "theirs";
+    /// <summary>The client's diff is applied as a new journal op.</summary>
+    public const string Ours = "ours";
+    /// <summary>The resolver's merged diff is applied as a new journal op.</summary>
+    public const string Merge = "merge";
+}
+
+/// <summary>One lifecycle transition on a conflict record.</summary>
+public sealed record SyncConflictEvent(string State, string Actor,
+    DateTimeOffset At, string? Note = null);
+
 /// <summary>
 /// Persisted conflict: the client's pushed diff vs. the server diff it diverged
 /// from — both verbatim, auditable. Re-push of the same op id returns this
-/// record instead of a second evaluation.
+/// record (with its resolution, once resolved) instead of a second evaluation.
 /// </summary>
 public sealed class SyncConflictEntry
 {
@@ -38,6 +53,8 @@ public sealed class SyncConflictEntry
     public required string Tenant { get; set; }
     public required string OpId { get; set; }
     public required string Aggregate { get; set; }
+    /// <summary>The aggregate's scope tag — drives resolver rights + filtering.</summary>
+    public string? Scope { get; set; }
     public long BaseSeq { get; set; }
     public long CurrentSeq { get; set; }
     /// <summary>The client's pushed ops, serialized PatchOp[].</summary>
@@ -45,9 +62,19 @@ public sealed class SyncConflictEntry
     /// <summary>The server ops since <see cref="BaseSeq"/>, serialized PatchOp[].</summary>
     public required string ServerDiff { get; set; }
     public string State { get; set; } = SyncConflictStates.Open;
+    /// <summary>Why the op conflicted, or the mandatory resolution reason.</summary>
     public string? Reason { get; set; }
     public string? CreatedBy { get; set; }
     public DateTimeOffset Created { get; set; }
+    public string? ClaimedBy { get; set; }
+    /// <summary><see cref="SyncResolutionMode"/> — null until resolved.</summary>
+    public string? ResolutionMode { get; set; }
+    /// <summary>Mode <c>merge</c>: the resolver-composed diff, serialized.</summary>
+    public string? ResolutionDiff { get; set; }
+    public string? ResolvedBy { get; set; }
+    public DateTimeOffset? ResolvedAt { get; set; }
+    /// <summary>Lifecycle events as a serialized <see cref="SyncConflictEvent"/> array.</summary>
+    public string History { get; set; } = "[]";
 }
 
 /// <summary>Resumable attachment blob: chunks append at the current length only.</summary>

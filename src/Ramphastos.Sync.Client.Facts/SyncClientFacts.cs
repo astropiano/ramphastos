@@ -105,6 +105,38 @@ public class SqliteSyncClientFacts : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Resolution_op_marks_queued_conflict_resolved()
+    {
+        await using var h = CreateHost();
+        var wo = await h.SeedServer();
+        var agg = new AggregateKey($"wo/{wo.Id}");
+        await h.Client.PullAsync();
+
+        // Server moves on; the client's push diverges → conflicted queue entry.
+        var entity = await h.S.Db.Orders.FindAsync(wo.Id);
+        entity!.Title = "server-moved";
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.MutateAsync(agg, d => { d["title"] = "client-edit"; return d; });
+        await h.Client.PushAsync();
+
+        var queued = await h.ClientDb.Conflicts.SingleAsync();
+        queued.State.Should().Be(ClientConflictStates.Conflicted);
+        queued.ServerId.Should().NotBeNull();
+
+        // Resolver declines → resolution row → pull transitions the queue entry.
+        var conflict = await h.S.Db.Conflicts.SingleAsync();
+        await h.S.Conflicts.ResolveAsync(conflict.Id, SyncResolutionMode.Theirs,
+            null, "server wins");
+        await h.Client.PullAsync();
+
+        var entry = await h.ClientDb.Conflicts.SingleAsync();
+        entry.State.Should().Be(ClientConflictStates.Resolved);
+        entry.Outcome.Should().Be("theirs");
+        entry.Reason.Should().Be("server wins");
+        entry.ServerId.Should().Be(conflict.Id.ToString("N"));
+    }
+
+    [Fact]
     public async Task Revoke_purges_scope_and_moves_pending_to_conflicts()
     {
         await using var h = CreateHost();

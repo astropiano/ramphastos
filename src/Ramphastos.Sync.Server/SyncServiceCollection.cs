@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Ramphastos.Sync.EfCore;
 
 namespace Ramphastos.Sync.Server;
@@ -20,6 +21,8 @@ public static class SyncServiceCollection
         services.AddScoped<SyncPullEngine>();
         services.AddScoped<SyncIntakePipeline>();
         services.AddScoped<SyncCompactor>();
+        services.AddScoped<SyncConflictService>();
+        services.TryAddScoped<ISyncResolvePolicy, AllowSyncResolutions>();
         services.AddScoped<SyncOpCapture>();
         services.AddScoped<ISyncOpCapture>(s => s.GetRequiredService<SyncOpCapture>());
         // Interceptor-side tenant resolves from the request identity.

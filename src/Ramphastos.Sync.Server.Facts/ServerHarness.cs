@@ -93,6 +93,14 @@ public sealed class TestIntake : ISyncIntakeHandler
     }
 }
 
+/// <summary>Mutable resolver-rights hook for facts.</summary>
+public sealed class TestResolvePolicy : ISyncResolvePolicy
+{
+    public bool Allow { get; set; } = true;
+    public Task<bool> CanResolveAsync(ISyncIdentity identity, SyncConflictEntry conflict,
+        CancellationToken ct) => Task.FromResult(Allow);
+}
+
 /// <summary>Scoped host wiring: one DI scope per identity.</summary>
 public sealed class ServerHost : IAsyncDisposable
 {
@@ -123,6 +131,8 @@ public sealed class ServerHost : IAsyncDisposable
         services.AddSingleton<ISyncProfileProvider>(s => s.GetRequiredService<StaticProfiles>());
         services.AddScoped<TestIntake>();
         services.AddScoped<ISyncIntakeHandler>(s => s.GetRequiredService<TestIntake>());
+        services.AddSingleton(new TestResolvePolicy());
+        services.AddScoped<ISyncResolvePolicy>(s => s.GetRequiredService<TestResolvePolicy>());
         services.AddDbContext<SyncDb>((sp, o) =>
         {
             configure(o);
@@ -156,6 +166,8 @@ public sealed class ServerScope(AsyncServiceScope scope) : IAsyncDisposable
     public SyncPullEngine Pull => P.GetRequiredService<SyncPullEngine>();
     public SyncIntakePipeline Intake => P.GetRequiredService<SyncIntakePipeline>();
     public SyncCompactor Compactor => P.GetRequiredService<SyncCompactor>();
+    public SyncConflictService Conflicts => P.GetRequiredService<SyncConflictService>();
+    public TestResolvePolicy Policy => P.GetRequiredService<TestResolvePolicy>();
     public SyncOpCapture Capture => P.GetRequiredService<SyncOpCapture>();
     public MutableIdentity Id => P.GetRequiredService<MutableIdentity>();
     public StaticProfiles Profiles => P.GetRequiredService<StaticProfiles>();
