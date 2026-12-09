@@ -46,6 +46,7 @@ public sealed class SyncPullEngine(
                 Agg = r.Aggregate,
                 Seq = r.AggregateSeq,
                 Diff = SyncJournalStore.DeserializeDiff(r).ToList(),
+                Scope = r.Scope,
             }).ToList();
 
         var to = page.Count > 0 ? page[^1].Seq : pull.Cursor;

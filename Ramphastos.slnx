@@ -9,6 +9,8 @@
     <Project Path="src/Ramphastos.Patch/Ramphastos.Patch.csproj" />
     <Project Path="src/Ramphastos.Protocol/Ramphastos.Protocol.csproj" />
     <Project Path="src/Ramphastos.Server/Ramphastos.Server.csproj" />
+    <Project Path="src/Ramphastos.Sync.Client/Ramphastos.Sync.Client.csproj" />
+    <Project Path="src/Ramphastos.Sync.Client.Facts/Ramphastos.Sync.Client.Facts.csproj" />
     <Project Path="src/Ramphastos.Sync.Core/Ramphastos.Sync.Core.csproj" />
     <Project Path="src/Ramphastos.Sync.EfCore/Ramphastos.Sync.EfCore.csproj" />
     <Project Path="src/Ramphastos.Sync.EfCore.Facts/Ramphastos.Sync.EfCore.Facts.csproj" />
