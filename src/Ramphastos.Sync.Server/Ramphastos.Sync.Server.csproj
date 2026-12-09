@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Durable-sync authority: sync_journal store, sync profiles with delivery-time filtering, cursor registry, validated push intake, resumable blob chunks, compaction, and the /sync HTTP endpoints.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
+    <ProjectReference Include="..\Ramphastos.Sync.Core\Ramphastos.Sync.Core.csproj" />
+    <ProjectReference Include="..\Ramphastos.Sync.EfCore\Ramphastos.Sync.EfCore.csproj" />
+    <ProjectReference Include="..\Ramphastos.Sync.Protocol\Ramphastos.Sync.Protocol.csproj" />
+  </ItemGroup>
+
+</Project>

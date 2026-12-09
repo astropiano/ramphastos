@@ -14,6 +14,8 @@
     <Project Path="src/Ramphastos.Sync.EfCore.Facts/Ramphastos.Sync.EfCore.Facts.csproj" />
     <Project Path="src/Ramphastos.Sync.Protocol/Ramphastos.Sync.Protocol.csproj" />
     <Project Path="src/Ramphastos.Sync.Protocol.Facts/Ramphastos.Sync.Protocol.Facts.csproj" />
+    <Project Path="src/Ramphastos.Sync.Server/Ramphastos.Sync.Server.csproj" />
+    <Project Path="src/Ramphastos.Sync.Server.Facts/Ramphastos.Sync.Server.Facts.csproj" />
     <Project Path="src/Ramphastos.Sync.Core.Facts/Ramphastos.Sync.Core.Facts.csproj" />
     <Project Path="src/Ramphastos.TestSdk/Ramphastos.TestSdk.csproj" />
   </Folder>
