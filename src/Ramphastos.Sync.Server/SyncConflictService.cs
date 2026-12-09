@@ -46,14 +46,14 @@ public sealed class SyncConflictService(
 {
     private DbContext Db => store.Db;
 
-    public async Task<List<SyncConflictEntry>> ListAsync(string? state = null,
+    public Task<List<SyncConflictEntry>> ListAsync(string? state = null,
         string? aggregate = null, string? assignee = null, CancellationToken ct = default) =>
-        [.. (await store.Conflicts
+        store.Conflicts
             .Where(c => c.Tenant == identity.Tenant)
             .Where(c => state == null || c.State == state)
             .Where(c => aggregate == null || c.Aggregate == aggregate)
             .Where(c => assignee == null || c.ClaimedBy == assignee)
-            .ToListAsync(ct)).OrderByDescending(c => c.Created)];
+            .OrderByDescending(c => c.Seq).ToListAsync(ct);
 
     /// <summary>Record plus the three-pane docs: base | ours (client) | theirs (server).</summary>
     public async Task<SyncConflictView> GetAsync(Guid id, CancellationToken ct = default)

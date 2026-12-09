@@ -49,6 +49,8 @@ public sealed record SyncConflictEvent(string State, string Actor,
 /// </summary>
 public sealed class SyncConflictEntry
 {
+    /// <summary>Monotonic store order — provider-agnostic ordering/paging key.</summary>
+    public long Seq { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public required string Tenant { get; set; }
     public required string OpId { get; set; }
@@ -101,7 +103,8 @@ public static class SyncServerModelExtensions
         modelBuilder.Entity<SyncConflictEntry>(e =>
         {
             e.ToTable("sync_conflicts");
-            e.HasKey(x => x.Id);
+            e.HasKey(x => x.Seq);
+            e.HasIndex(x => x.Id).IsUnique();
             e.HasIndex(x => new { x.Tenant, x.OpId });
             e.HasIndex(x => new { x.Tenant, x.State });
         });
