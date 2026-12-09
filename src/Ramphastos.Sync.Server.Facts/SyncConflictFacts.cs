@@ -162,7 +162,7 @@ public abstract class SyncConflictFactsBase
 
         var doc = await s.Store.ReplayAsync("t1", $"wo/{wo.Id}");
         doc["title"]!.GetValue<string>().Should().Be("merged");
-        (await s.Db.Conflicts.FindAsync(conflict.Id))!.ResolutionDiff
+        (await s.Db.Conflicts.SingleAsync(c => c.Id == conflict.Id))!.ResolutionDiff
             .Should().Contain("merged");
 
         var act = () => s.Conflicts.ResolveAsync(Guid.NewGuid(),

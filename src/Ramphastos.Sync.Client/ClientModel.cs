@@ -56,6 +56,8 @@ public static class ClientConflictStates
 /// <summary>A conflict the client must surface: both diffs verbatim.</summary>
 public sealed class ClientConflict
 {
+    /// <summary>Monotonic store order — SQLite-safe ordering key.</summary>
+    public long Seq { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
     public required string OpId { get; set; }
     public required string Aggregate { get; set; }
@@ -97,7 +99,8 @@ public static class SyncClientModelExtensions
         modelBuilder.Entity<ClientConflict>(e =>
         {
             e.ToTable("client_conflicts");
-            e.HasKey(x => x.Id);
+            e.HasKey(x => x.Seq);
+            e.HasIndex(x => x.Id).IsUnique();
             e.HasIndex(x => x.OpId);
             e.HasIndex(x => x.State);
         });

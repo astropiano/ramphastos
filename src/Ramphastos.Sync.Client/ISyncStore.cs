@@ -127,14 +127,14 @@ public sealed class EfSyncStore(DbContext db) : ISyncStore
         await db.SaveChangesAsync(ct);
     }
 
-    public async Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>
-        [.. (await Conflicts.ToListAsync(ct)).OrderByDescending(c => c.Created)];
+    public Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>
+        Conflicts.OrderByDescending(c => c.Seq).ToListAsync(ct);
 
     public async Task<bool> ResolveConflictAsync(string opId, string outcome,
         string? reason, string? serverId, CancellationToken ct = default)
     {
-        var entry = (await Conflicts.Where(c => c.OpId == opId).ToListAsync(ct))
-            .OrderByDescending(c => c.Created).FirstOrDefault();
+        var entry = await Conflicts.Where(c => c.OpId == opId)
+            .OrderByDescending(c => c.Seq).FirstOrDefaultAsync(ct);
         if (entry is null) return false;
         entry.State = ClientConflictStates.Resolved;
         entry.Outcome = outcome;
