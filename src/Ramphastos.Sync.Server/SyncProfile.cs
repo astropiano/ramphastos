@@ -22,6 +22,20 @@ public sealed record SyncProfile(
 {
     public static SyncProfile Open { get; } = new(1, new HashSet<string>(), FieldWhitelist.All);
     public bool Sees(string? scope) => scope is null || Scopes.Contains(scope);
+
+    /// <summary>Optional host write gate over scope tags. When unset,
+    /// <see cref="MayWrite"/> falls back to <see cref="Sees"/> — a replica may
+    /// write exactly the scopes it can read. Hosts narrow it (read-only
+    /// scopes); fachliche rights beyond that stay with the intake handler.
+    /// </summary>
+    public Func<string, bool>? WriteGuard { get; init; }
+
+    /// <summary>May this profile push to an aggregate tagged
+    /// <paramref name="scope"/>? Unscoped aggregates (null) are writable by
+    /// every profile — their rows broadcast to all replicas by definition.
+    /// </summary>
+    public bool MayWrite(string? scope) =>
+        scope is null || (WriteGuard?.Invoke(scope) ?? Sees(scope));
 }
 
 /// <summary>Host-implemented: maps identity → current sync profile.</summary>

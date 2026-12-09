@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
 using Ramphastos.Sync.EfCore;
 using Ramphastos.Sync.Protocol;
 
@@ -26,23 +27,47 @@ public sealed class SyncPullEngine(
         var last = scanned.Count <= limit;
         var page = scanned.Take(limit).ToList();
 
-        var capability = page.Where(r => r.Kind == SyncJournalKind.Capability)
-            .Select(ToCapabilityOp)
-            // Security: expired grants never deliver; device-bound grants reach
-            // only the device they were issued to.
-            .Where(c => Deliverable(c, pull.Device))
-            .ToList();
+        // Terminal-rights delivery: within a page — and across the journal —
+        // only the latest capability op per (scope, device-binding) carries
+        // meaning. A revoke superseded by a later grant is stale history;
+        // delivering it would purge replicas a resync just rebuilt.
+        var capability = await TerminalCapabilityAsync(page, pull.Device, ct);
+
+        // Resync points: a (re)gained scope needs its full history — revoke
+        // purges the local base, so one seq before the scope's first data row
+        // is the rewind floor the client's cursor drops to.
+        var bumpScopes = profile.Version != pull.Profile
+            ? profile.Scopes : (IReadOnlySet<string>)new HashSet<string>();
+        var resync = await ResyncPointsAsync(capability, bumpScopes, ct);
+        for (var i = 0; i < capability.Count; i++)
+        {
+            var grant = capability[i];
+            if (grant.Op != CapabilityOpKind.Grant
+                || !resync.TryGetValue(grant.Scope, out var from)
+                || grant.Meta is not (null or JsonObject)) continue;
+            var meta = grant.Meta as JsonObject ?? [];
+            meta["from_seq"] = from;
+            capability[i] = grant with { Meta = meta };
+        }
+
         if (profile.Version != pull.Profile)
+        {
+            var meta = new JsonObject
+            {
+                ["version"] = profile.Version,
+                ["scopes"] = new JsonArray(profile.Scopes.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
+            };
+            var scoped = resync.Where(kv => profile.Scopes.Contains(kv.Key)).ToList();
+            if (scoped.Count > 0)
+                meta["resync"] = new JsonObject(scoped.Select(kv =>
+                    new KeyValuePair<string, JsonNode?>(kv.Key, JsonValue.Create(kv.Value))));
             capability.Insert(0, new CapabilityOp
             {
                 Op = CapabilityOpKind.ProfileBump,
                 Scope = "profile",
-                Meta = new JsonObject
-                {
-                    ["version"] = profile.Version,
-                    ["scopes"] = new JsonArray(profile.Scopes.Select(s => (JsonNode)JsonValue.Create(s)!).ToArray()),
-                },
+                Meta = meta,
             });
+        }
 
         var ops = page.Where(r => r.Kind is SyncJournalKind.Data or SyncJournalKind.Resolution
                 && profile.Sees(r.Scope))
@@ -72,6 +97,53 @@ public sealed class SyncPullEngine(
             Capability = capability,
             Ops = ops,
         };
+    }
+
+    /// <summary>Capability rows of the page, collapsed to the journal's
+    /// terminal op per (scope, device-binding), then delivery-filtered.
+    /// Superseded ops — a revoke a later grant undid — are stale history and
+    /// never deliver, on first scan or on resync replays alike.</summary>
+    private async Task<List<CapabilityOp>> TerminalCapabilityAsync(
+        List<SyncJournalEntry> page, string device, CancellationToken ct)
+    {
+        var rows = page.Where(r => r.Kind == SyncJournalKind.Capability).ToList();
+        if (rows.Count == 0) return [];
+        var scopes = rows.Select(r => r.Scope ?? "").ToHashSet();
+        var history = await store.Journal
+            .Where(j => j.Tenant == identity.Tenant
+                && j.Kind == SyncJournalKind.Capability && scopes.Contains(j.Scope!))
+            .ToListAsync(ct);
+        var latest = history
+            .GroupBy(j => (j.Scope ?? "", Binding(j)))
+            .ToDictionary(g => g.Key, g => g.Max(x => x.Seq));
+        return rows
+            .Where(r => r.Seq == latest[(r.Scope ?? "", Binding(r))])
+            .Select(ToCapabilityOp)
+            // Security: expired grants never deliver; device-bound grants reach
+            // only the device they were issued to.
+            .Where(c => Deliverable(c, device))
+            .ToList();
+
+        static string Binding(SyncJournalEntry row) =>
+            ToCapabilityOp(row).Meta?["device"]?.GetValue<string>() ?? "";
+    }
+
+    /// <summary>One seq before each scope's first data row — the cursor floor
+    /// for a (re)gained scope. Purge-on-revoke drops the local base, so the
+    /// resync must replay the scope's whole history, not just rows since the
+    /// grant.</summary>
+    private async Task<IReadOnlyDictionary<string, long>> ResyncPointsAsync(
+        List<CapabilityOp> capability, IReadOnlySet<string> profileScopes,
+        CancellationToken ct)
+    {
+        var scopes = capability.Where(c => c.Op == CapabilityOpKind.Grant)
+            .Select(c => c.Scope).Concat(profileScopes).ToHashSet();
+        if (scopes.Count == 0) return new Dictionary<string, long>();
+        return await store.Journal
+            .Where(j => j.Tenant == identity.Tenant && j.Kind == SyncJournalKind.Data
+                && j.Scope != null && scopes.Contains(j.Scope))
+            .GroupBy(j => j.Scope!)
+            .ToDictionaryAsync(g => g.Key, g => g.Min(x => x.Seq) - 1, ct);
     }
 
     /// <summary>Grant enforcement: <c>meta.expires</c> bounds validity,

@@ -29,10 +29,13 @@ public sealed class SyncIntakePipeline(
         // The op's posted diff is the canonical journal row — domain effects the
         // handler stages must not echo as second diffs.
         capture.SuppressEntityRows = true;
+        var seen = new HashSet<string>();
 
         try
         {
-        foreach (var unit in Units(push.Ops))
+        // Distinct op ids only — a duplicate inside one message hasn't hit
+        // the ledger yet and would slip the idempotency check.
+        foreach (var unit in Units(push.Ops.Where(o => seen.Add(o.Id))))
         {
             var pending = new List<PushOp>();
             foreach (var op in unit)
@@ -60,12 +63,25 @@ public sealed class SyncIntakePipeline(
                 // Delete of an aggregate the journal never saw is a no-op.
                 if (maxSeq == 0 && IsWholeRemove(op.Diff)) { settled.Add(op); continue; }
 
+                // Write-scope gate: the device may push only into scopes its
+                // profile allows — default: what it can see (SyncProfile.MayWrite).
+                // The scope tag lives on the aggregate's latest row — a caught-up
+                // replica produces no rows since base, but the scope still holds.
+                var scope = serverRows.Count > 0 ? serverRows[^1].Scope
+                    : await store.LatestScopeAsync(identity.Tenant, op.Agg, ct);
+                if (!profile.MayWrite(scope))
+                {
+                    conflicts.Add(ConflictFor(op, serverDiff,
+                        $"profile has no write right for scope '{scope}'",
+                        maxSeq, push.Device, scope));
+                    continue;
+                }
+
                 var baseDoc = await store.ReplayAsync(identity.Tenant, op.Agg, op.Base, ct);
                 var current = await store.ReplayAsync(identity.Tenant, op.Agg, ct: ct);
                 var merge = serverDiff.Length == 0
                     ? new MergeResult(true, null, null)
                     : ThreeWayMerge.Merge(baseDoc, op.Diff.ToArray(), serverDiff, profile.Whitelist);
-                var scope = serverRows.Count > 0 ? serverRows[^1].Scope : null;
                 if (merge.Auto)
                     evals.Add(new(op, serverDiff, baseDoc, current, maxSeq,
                         op.Diff.ToArray(), scope));
@@ -95,8 +111,11 @@ public sealed class SyncIntakePipeline(
             else
             {
                 if (unit.Key is string gid) capture.BeginGroup(gid);
+                // The accepted row keeps the aggregate's scope tag — a null
+                // scope would broadcast the write to every profile.
                 foreach (var e in evals)
-                    capture.Post(new AggregateKey(e.Op.Agg), e.Diff, opId: e.Op.Id);
+                    capture.Post(new AggregateKey(e.Op.Agg), e.Diff,
+                        opId: e.Op.Id, scope: e.Scope);
                 result.Acks.AddRange(evals.Select(e => e.Op.Id));
             }
             result.Acks.AddRange(settled.Select(o => o.Id));

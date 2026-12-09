@@ -51,8 +51,22 @@ public sealed record MergeResult(bool Auto, PatchOp[]? Merged, ConflictRecord? C
 - Key-addressed collections: DTOs serialize children as id-keyed objects;
   positional array ops are legal but always-conflict on divergence.
 - Capability ops (`grant`/`revoke`/`profile-bump`) precede all data ops in a page.
+- Only the terminal capability op per (scope, device-binding) delivers;
+  superseded ops are suppressed at page-build time.
+- Scope (re)gain carries a resync point (`meta.from_seq` on grants,
+  `meta.resync` on bumps) — the client rewinds its cursor and replays the
+  scope's full history; scope drops purge like a revoke.
 - Intake boundary: library owns transport/order/ledger; host app implements
   `ISyncIntakeHandler` (rights → rules → references → version).
+- Write-scope is gated by the profile: `SyncProfile.MayWrite` defaults to
+  `Sees` (write what you can see); hosts narrow via `WriteGuard`. New
+  (unscoped) aggregates are writable by every profile — scope assignment
+  on creation is host domain logic in the intake handler.
+- Journal `(tenant, aggregate, aggregate_seq)` is a UNIQUE index — the
+  seq allocator races under concurrent writers by design; the loser fails
+  at commit and must retry the unit of work
+  (`SaveChangesWithSyncRetryAsync` wraps this). Hosts creating the schema
+  themselves must adopt the unique index.
 - No LWW anywhere; conflict = record holding both versions (§3).
 
 ## 2. What tests it needs

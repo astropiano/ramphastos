@@ -79,15 +79,15 @@ public sealed class SyncHost : IAsyncDisposable
     public static PatchOp[] Ops(SyncJournalEntry row) =>
         JsonSerializer.Deserialize<PatchOp[]>(row.Diff, SyncMessageSerializer.Options)!;
 
-    /// <summary>Replay the journal for one aggregate onto an empty document.</summary>
+    /// <summary>Replay the journal for one aggregate onto an empty document —
+    /// mirrors SyncJournalStore.ReplayAsync: resume after the last tombstone.</summary>
     public static JsonObject Replay(string aggregate, IEnumerable<SyncJournalEntry> journal)
     {
+        var rows = journal.Where(j => j.Aggregate == aggregate)
+            .OrderBy(j => j.AggregateSeq).ToList();
         var doc = new JsonObject();
-        foreach (var row in journal.Where(j => j.Aggregate == aggregate).OrderBy(j => j.AggregateSeq))
-        {
-            if (row.Tombstone) return doc;
+        foreach (var row in rows.Skip(rows.FindLastIndex(r => r.Tombstone) + 1))
             foreach (var op in Ops(row)) JsonPatchApplier.Apply(doc, op);
-        }
         return doc;
     }
 

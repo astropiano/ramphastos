@@ -35,6 +35,8 @@ public sealed class FuzzStore(ISyncStore inner, Random rng, double killRate) : I
     { Guard(); return inner.GetCursorAsync(ct); }
     public Task SetCursorAsync(long seq, int profileVersion, CancellationToken ct = default)
     { Guard(); return inner.SetCursorAsync(seq, profileVersion, ct); }
+    public Task ResyncFromAsync(long seq, CancellationToken ct = default)
+    { Guard(); return inner.ResyncFromAsync(seq, ct); }
     public Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default)
     { Guard(); return inner.GetProfileAsync(ct); }
     public Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default)

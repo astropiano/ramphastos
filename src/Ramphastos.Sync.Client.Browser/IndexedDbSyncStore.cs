@@ -93,6 +93,16 @@ public sealed class IndexedDbSyncStore : ISyncStore
         await Idb.Put(State, Ser(state));
     }
 
+    public async Task ResyncFromAsync(long seq, CancellationToken ct = default)
+    {
+        var state = await GetStateAsync();
+        if (seq < state.CursorSeq)
+        {
+            state.CursorSeq = seq;
+            await Idb.Put(State, Ser(state));
+        }
+    }
+
     public async Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(
         CancellationToken ct = default)
     {
