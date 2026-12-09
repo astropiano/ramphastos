@@ -27,7 +27,11 @@ public sealed class SyncPullEngine(
         var page = scanned.Take(limit).ToList();
 
         var capability = page.Where(r => r.Kind == SyncJournalKind.Capability)
-            .Select(ToCapabilityOp).ToList();
+            .Select(ToCapabilityOp)
+            // Security: expired grants never deliver; device-bound grants reach
+            // only the device they were issued to.
+            .Where(c => Deliverable(c, pull.Device))
+            .ToList();
         if (profile.Version != pull.Profile)
             capability.Insert(0, new CapabilityOp
             {
@@ -68,6 +72,18 @@ public sealed class SyncPullEngine(
             Capability = capability,
             Ops = ops,
         };
+    }
+
+    /// <summary>Grant enforcement: <c>meta.expires</c> bounds validity,
+    /// <c>meta.device</c> binds the op to one device.</summary>
+    private static bool Deliverable(CapabilityOp cap, string device)
+    {
+        if (cap.Meta?["expires"] is { } e &&
+            e.GetValue<DateTimeOffset>() <= DateTimeOffset.UtcNow)
+            return false;
+        if (cap.Meta?["device"] is { } d && d.GetValue<string>() != device)
+            return false;
+        return true;
     }
 
     private static CapabilityOp ToCapabilityOp(SyncJournalEntry row) =>
