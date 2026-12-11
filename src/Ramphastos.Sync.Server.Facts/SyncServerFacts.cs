@@ -573,9 +573,21 @@ public class SqliteSyncServerFacts : SyncServerFactsBase, IAsyncDisposable
 /// </summary>
 public class PgSyncServerFacts : SyncServerFactsBase, IAsyncLifetime
 {
-    private static bool DockerAvailable =>
-        File.Exists("/var/run/docker.sock")
-        || Environment.GetEnvironmentVariable("DOCKER_HOST") is { Length: > 0 };
+    private static bool DockerAvailable
+    {
+        get
+        {
+            if (Environment.GetEnvironmentVariable("DOCKER_HOST") is { Length: > 0 }) return true;
+            try
+            {
+                using var s = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix,
+                    System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified);
+                s.Connect(new System.Net.Sockets.UnixDomainSocketEndPoint("/var/run/docker.sock"));
+                return true;
+            }
+            catch { return false; }
+        }
+    }
 
     private Testcontainers.PostgreSql.PostgreSqlContainer? _pg;
 
