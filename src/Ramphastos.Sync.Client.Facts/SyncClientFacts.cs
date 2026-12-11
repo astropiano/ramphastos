@@ -105,6 +105,44 @@ public class SqliteSyncClientFacts : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Profile_bump_resyncs_only_uncovered_scopes()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a", "dept/b" }, FieldWhitelist.All);
+        await h.SeedServer("held-a", dept: "a");
+        await h.SeedServer("held-b", dept: "b");
+        // dept/x history written while the profile can't see it — the cursor
+        // passes it filtered, so the later grant owes a resync.
+        var woX = await h.SeedServer("newscope", dept: "x");
+        await h.Client.PullAllAsync();
+
+        // Bump adds dept/x — the server's resync map carries floors for every
+        // scope with rows, but only the gained scope is owed a replay.
+        h.S.Profiles.Profile = new SyncProfile(2,
+            new HashSet<string> { "dept/a", "dept/b", "dept/x" },
+            FieldWhitelist.All);
+        var bump = await h.Client.PullAsync();
+        bump.Capability.Should().Contain(c => c.Op == CapabilityOpKind.ProfileBump);
+
+        // Drain the resync: the rewind starts at dept/x's floor, so not one
+        // held-scope row is re-delivered — firing on "floor < cursor" alone
+        // would replay dept/a and dept/b wholesale.
+        var delivered = new List<PageOp>();
+        SyncPageMessage page;
+        do { page = await h.Client.PullAsync(); delivered.AddRange(page.Ops); }
+        while (!page.Last);
+        delivered.Where(o => o.Scope is "dept/a" or "dept/b").Should().BeEmpty(
+            "held-and-covered scopes must not rewind on a profile bump");
+        delivered.Should().Contain(o => o.Agg == $"wo/{woX.Id}",
+            "the gained scope replays its history");
+        (await h.Store.GetUncoveredScopesAsync()).Should().BeEmpty(
+            "the resync's rewind commit clears the coverage flag");
+        (await h.Client.GetAsync(new AggregateKey($"wo/{woX.Id}")))
+            .Doc["title"]!.GetValue<string>().Should().Be("newscope");
+    }
+
+    [Fact]
     public async Task Resolution_op_marks_queued_conflict_resolved()
     {
         await using var h = CreateHost();

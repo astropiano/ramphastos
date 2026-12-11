@@ -230,11 +230,20 @@ replay would re-purge the replicas it just rebuilt).
 Re-gaining a scope needs a resync point, not just the scope flag: revoke
 purges the local base, so `meta.from_seq` (on `grant`) and `meta.resync`
 (on `profile-bump`) carry one seq before the scope's first data row. The
-client rewinds whenever the floor sits below its durable cursor —
-coverage, not the scope-set transition: a kill between the profile write
-and the rewind leaves the scope held with intent lost, and redelivery
-must re-fire — and skips the page's mid-history rows for that scope;
-redelivery replays the scope whole. Drops work the other way: `revoke`, or a scope missing from a
+client rewinds whenever the floor sits below its durable cursor AND the
+scope is owed coverage: a scope gained by the bump/grant, or one still
+flagged in `client_sync_state.uncovered_scopes`. The flag is marked
+before the profile write that holds the scope and cleared in the same
+commit as the cursor rewind — a kill between the two leaves the flag
+set, so redelivery re-fires the resync and replays the scope whole.
+`floor < cursor` alone cannot tell held-and-covered from
+held-but-purged — without the flag, every profile bump would rewind
+every held scope with history. Purging a scope (revoke, or a scope
+missing from a profile-bump's set) also marks it uncovered: a later
+re-grant owes it a resync. `uncovered_scopes` doubles as the
+which-scopes-are-behind observability surface.
+
+Drops work the other way: `revoke`, or a scope missing from a
 profile-bump's set, purges the scope's replicas and moves its pending ops
 to the conflict queue.
 
