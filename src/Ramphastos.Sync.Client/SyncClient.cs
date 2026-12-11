@@ -202,6 +202,9 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
                     ServerDiff = Serialize(c.TheirDiff ?? []),
                     State = ClientConflictStates.Conflicted,
                     ServerId = c.Id,
+                    // Open records carry the creation cause on the wire —
+                    // "no write right for scope X" vs. real divergence.
+                    Reason = c.Reason ?? c.Cause,
                 }, ct);
             }
             await store.RemoveFromOutboxAsync(c.Op, ct);

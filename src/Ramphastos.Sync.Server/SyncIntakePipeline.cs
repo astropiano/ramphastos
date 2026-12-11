@@ -182,6 +182,7 @@ public sealed class SyncIntakePipeline(
             ClientDiff = SyncJournalStore.SerializeDiff(op.Diff),
             ServerDiff = SyncJournalStore.SerializeDiff(serverDiff),
             Reason = reason,
+            Cause = reason,
             CreatedBy = $"{identity.User}@{device}",
             Created = DateTimeOffset.UtcNow,
         };
@@ -200,6 +201,7 @@ public sealed class SyncIntakePipeline(
         State = c.State,
         Mode = c.ResolutionMode,
         Reason = c.State == SyncConflictStates.Resolved ? c.Reason : null,
+        Cause = c.Cause,
     };
 
     internal static bool IsWholeRemove(IReadOnlyList<PatchOp> diff) =>

@@ -204,6 +204,39 @@ public abstract class SyncConflictFactsBase
     }
 
     [SkippableFact]
+    public async Task Open_conflict_wire_carries_its_cause()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        var wo = new WorkOrder { Title = "seed" };
+        s.Db.Orders.Add(wo);
+        await s.Db.SaveChangesAsync();
+
+        s.Handler.On = _ => new IntakeVerdict.Reject(
+            "profile has no write right for scope 'obj/4412'");
+        var result = await s.Intake.PushAsync(new SyncPushMessage
+        {
+            Device = "dev-1",
+            Ops =
+            [
+                new PushOp
+                {
+                    Id = "op-1", Agg = $"wo/{wo.Id}", Base = 1,
+                    Diff = [Replace("/title", "client")],
+                },
+            ],
+        });
+        var wire = result.Conflicts.Should().ContainSingle().Subject;
+        wire.State.Should().Be("open");
+        wire.Reason.Should().BeNull("open records carry the cause, not a resolution reason");
+        wire.Cause.Should().Be("profile has no write right for scope 'obj/4412'",
+            "the conflicting device needs to tell a rights rejection from real divergence");
+        (await s.Db.Conflicts.SingleAsync()).Cause.Should()
+            .Be("profile has no write right for scope 'obj/4412'",
+                "the entity keeps the cause after resolution overwrites Reason");
+    }
+
+    [SkippableFact]
     public async Task Resolution_row_reaches_the_losing_client_pull()
     {
         await using var h = CreateHost();

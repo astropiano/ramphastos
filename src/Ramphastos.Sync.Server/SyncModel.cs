@@ -66,6 +66,10 @@ public sealed class SyncConflictEntry
     public string State { get; set; } = SyncConflictStates.Open;
     /// <summary>Why the op conflicted, or the mandatory resolution reason.</summary>
     public string? Reason { get; set; }
+    /// <summary>The creation cause, immutable — <see cref="Reason"/> is
+    /// overwritten by the resolution reason at resolve; this keeps why the
+    /// record exists on the wire for open records.</summary>
+    public string? Cause { get; set; }
     public string? CreatedBy { get; set; }
     public DateTimeOffset Created { get; set; }
     public string? ClaimedBy { get; set; }
