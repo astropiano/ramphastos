@@ -247,6 +247,22 @@ Drops work the other way: `revoke`, or a scope missing from a
 profile-bump's set, purges the scope's replicas and moves its pending ops
 to the conflict queue.
 
+The same machinery repairs a poison page: a data op that fails to apply
+(corrupt replica base — the legacy client's
+`property-update-failure` case) marks its scope uncovered, resets that
+replica's `base_seq` (it vouched only for ops applied to a healthy doc),
+queues a `repair-failed` conflict record, and skips the scope's
+remaining ops in the page. The next pull then carries `resync` scopes:
+the server answers each with a synthetic `resync` capability op bearing
+`meta.from_seq` (the scope's floor, rights-filtered through `Sees`),
+the client rewinds, and the whole scope replays — the replayed root
+`add ""` rebuilds the replica outright, so no healthy base is required.
+An unscoped failure requests a full rewind. Rounds are bounded per
+`PullAllAsync` call; a genuinely malformed op leaves the scope flagged
+and the failure visible in the conflict queue rather than looping
+silently. A client can also request a scope repair explicitly via
+`SyncClient.ResyncScopeAsync` — the legacy client's `resync-request`.
+
 An expired grant delivers nothing — including as the terminal op: the
 superseded revoke stays suppressed, so the client keeps whatever it last
 knew (a profile-bump's scope set is authoritative and resolves it either

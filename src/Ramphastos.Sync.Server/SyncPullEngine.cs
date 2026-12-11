@@ -69,6 +69,22 @@ public sealed class SyncPullEngine(
             });
         }
 
+        // Client-requested repairs: emit a resync floor per requested scope
+        // the profile may see — the client replays the scope whole below its
+        // cursor, rebuilding a corrupt replica base.
+        if (pull.Resync is { Count: > 0 })
+        {
+            var repair = await ResyncPointsAsync([],
+                pull.Resync.Where(profile.Sees).ToHashSet(), ct);
+            foreach (var (scope, floor) in repair)
+                capability.Insert(0, new CapabilityOp
+                {
+                    Op = CapabilityOpKind.Resync,
+                    Scope = scope,
+                    Meta = new JsonObject { ["from_seq"] = floor },
+                });
+        }
+
         var ops = page.Where(r => r.Kind is SyncJournalKind.Data or SyncJournalKind.Resolution
                 && profile.Sees(r.Scope))
             .Select(r => new PageOp
