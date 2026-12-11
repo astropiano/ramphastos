@@ -107,8 +107,13 @@ public sealed class FaultingStore(ISyncStore inner) : ISyncStore
         inner.GetCursorAsync(ct);
     public Task SetCursorAsync(long seq, int profileVersion, CancellationToken ct = default)
     { GuardCursorWrite(); return inner.SetCursorAsync(seq, profileVersion, ct); }
-    public Task ResyncFromAsync(long seq, CancellationToken ct = default)
-    { GuardCursorWrite(); return inner.ResyncFromAsync(seq, ct); }
+    public Task ResyncFromAsync(long seq, IEnumerable<string>? resynced = null,
+        CancellationToken ct = default)
+    { GuardCursorWrite(); return inner.ResyncFromAsync(seq, resynced, ct); }
+    public Task<HashSet<string>> GetUncoveredScopesAsync(CancellationToken ct = default) =>
+        inner.GetUncoveredScopesAsync(ct);
+    public Task MarkUncoveredAsync(IEnumerable<string> scopes, CancellationToken ct = default) =>
+        inner.MarkUncoveredAsync(scopes, ct);
     public Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default) =>
         inner.GetProfileAsync(ct);
     public Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default) =>

@@ -35,9 +35,17 @@ public sealed class ClientSyncState
 {
     public string Id { get; set; } = "default";
     public long CursorSeq { get; set; }
-    public int ProfileVersion { get; set; } = 1;
+    /// <summary>Starts at 0 so the first pull always receives the profile-bump
+    /// — the client learns its scope set up front instead of treating every
+    /// scope as newly gained on the first real bump.</summary>
+    public int ProfileVersion { get; set; }
     /// <summary>Scopes this replica currently holds, as a JSON array.</summary>
     public string Scopes { get; set; } = "[]";
+    /// <summary>Held scopes whose history is not (or no longer) downloaded —
+    /// a resync has been decided but its rewind not yet committed. Also marks
+    /// purged scopes. JSON array; doubles as the "which scopes are behind"
+    /// observability surface.</summary>
+    public string UncoveredScopes { get; set; } = "[]";
 }
 
 /// <summary>States of a queued conflict on the client.</summary>

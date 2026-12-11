@@ -93,15 +93,35 @@ public sealed class IndexedDbSyncStore : ISyncStore
         await Idb.Put(State, Ser(state));
     }
 
-    public async Task ResyncFromAsync(long seq, CancellationToken ct = default)
+    public async Task ResyncFromAsync(long seq, IEnumerable<string>? resynced = null,
+        CancellationToken ct = default)
     {
         var state = await GetStateAsync();
-        if (seq < state.CursorSeq)
+        if (seq < state.CursorSeq) state.CursorSeq = seq;
+        if (resynced is not null)
         {
-            state.CursorSeq = seq;
-            await Idb.Put(State, Ser(state));
+            var uncovered = Uncovered(state);
+            uncovered.ExceptWith(resynced);
+            state.UncoveredScopes = JsonSerializer.Serialize(uncovered.OrderBy(s => s));
         }
+        await Idb.Put(State, Ser(state));
     }
+
+    public async Task<HashSet<string>> GetUncoveredScopesAsync(
+        CancellationToken ct = default) => Uncovered(await GetStateAsync());
+
+    public async Task MarkUncoveredAsync(IEnumerable<string> scopes,
+        CancellationToken ct = default)
+    {
+        var state = await GetStateAsync();
+        var uncovered = Uncovered(state);
+        uncovered.UnionWith(scopes);
+        state.UncoveredScopes = JsonSerializer.Serialize(uncovered.OrderBy(s => s));
+        await Idb.Put(State, Ser(state));
+    }
+
+    private static HashSet<string> Uncovered(ClientSyncState state) =>
+        [.. JsonSerializer.Deserialize<string[]>(state.UncoveredScopes) ?? []];
 
     public async Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(
         CancellationToken ct = default)

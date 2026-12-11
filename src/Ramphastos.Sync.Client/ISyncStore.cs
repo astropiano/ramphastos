@@ -25,10 +25,21 @@ public interface ISyncStore
     Task SetCursorAsync(long seq, int profileVersion, CancellationToken ct = default);
     /// <summary>Rewind the pull cursor below its high-watermark — a (re)gained
     /// scope re-delivers history the filtered cursor already passed. The one
-    /// call allowed to regress the cursor.</summary>
-    Task ResyncFromAsync(long seq, CancellationToken ct = default);
+    /// call allowed to regress the cursor. Clears the uncovered flag for
+    /// <paramref name="resynced"/> scopes in the same commit — once the cursor
+    /// sits at the floor, normal page delivery guarantees their coverage.</summary>
+    Task ResyncFromAsync(long seq, IEnumerable<string>? resynced = null,
+        CancellationToken ct = default);
     Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default);
     Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default);
+    /// <summary>Scopes owed a resync: marked when coverage is purged or a
+    /// resync is decided, cleared when its rewind commits. "floor &lt; cursor"
+    /// alone can't tell held-and-covered from held-but-purged — this flag can.</summary>
+    Task<HashSet<string>> GetUncoveredScopesAsync(CancellationToken ct = default);
+    /// <summary>Durably mark scopes uncovered. Must run BEFORE the profile
+    /// write that holds them — a kill between the two still re-fires the
+    /// resync on redelivery (the reverse order would reopen that hole).</summary>
+    Task MarkUncoveredAsync(IEnumerable<string> scopes, CancellationToken ct = default);
 
     // Conflict queue.
     Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default);
@@ -108,15 +119,37 @@ public sealed class EfSyncStore(DbContext db) : ISyncStore
         await db.SaveChangesAsync(ct);
     }
 
-    public async Task ResyncFromAsync(long seq, CancellationToken ct = default)
+    public async Task ResyncFromAsync(long seq, IEnumerable<string>? resynced = null,
+        CancellationToken ct = default)
     {
         var state = await GetStateAsync(ct);
-        if (seq < state.CursorSeq)
+        if (seq < state.CursorSeq) state.CursorSeq = seq;
+        if (resynced is not null)
         {
-            state.CursorSeq = seq;
-            await db.SaveChangesAsync(ct);
+            var uncovered = Uncovered(state);
+            uncovered.ExceptWith(resynced);
+            state.UncoveredScopes = System.Text.Json.JsonSerializer
+                .Serialize(uncovered.OrderBy(s => s));
         }
+        await db.SaveChangesAsync(ct);
     }
+
+    public async Task<HashSet<string>> GetUncoveredScopesAsync(CancellationToken ct = default) =>
+        Uncovered(await GetStateAsync(ct));
+
+    public async Task MarkUncoveredAsync(IEnumerable<string> scopes, CancellationToken ct = default)
+    {
+        var state = await GetStateAsync(ct);
+        var uncovered = Uncovered(state);
+        uncovered.UnionWith(scopes);
+        state.UncoveredScopes = System.Text.Json.JsonSerializer
+            .Serialize(uncovered.OrderBy(s => s));
+        await db.SaveChangesAsync(ct);
+    }
+
+    private static HashSet<string> Uncovered(ClientSyncState state) =>
+        [.. System.Text.Json.JsonSerializer
+            .Deserialize<string[]>(state.UncoveredScopes) ?? []];
 
     public async Task<(int Version, HashSet<string> Scopes)> GetProfileAsync(CancellationToken ct = default)
     {
