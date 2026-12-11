@@ -508,6 +508,26 @@ public class SqliteSyncClientFacts : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Push_reject_queues_conflict_with_the_wire_cause()
+    {
+        await using var h = CreateHost();
+        var wo = await h.SeedServer("v1");
+        var agg = new AggregateKey($"wo/{wo.Id}");
+        await h.Client.PullAsync();
+        await h.Client.MutateAsync(agg, d => { d["title"] = "local"; return d; });
+
+        h.S.Handler.On = _ => new IntakeVerdict.Reject(
+            "profile has no write right for scope 'obj/4412'");
+        var result = await h.Client.PushAsync();
+
+        result.Conflicts.Should().ContainSingle();
+        var conflict = h.ClientDb.Conflicts.Should().ContainSingle().Subject;
+        conflict.State.Should().Be(ClientConflictStates.Conflicted);
+        conflict.Reason.Should().Be("profile has no write right for scope 'obj/4412'",
+            "the device sees WHY its op conflicted — rights vs. real divergence");
+    }
+
+    [Fact]
     public async Task Full_roundtrip_client_change_reaches_server()
     {
         await using var h = CreateHost();

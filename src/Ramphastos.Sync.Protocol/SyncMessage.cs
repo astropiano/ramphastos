@@ -141,6 +141,12 @@ public sealed record SyncConflict
     public string? Mode { get; init; }
     /// <summary>Once resolved: the resolver's mandatory reason.</summary>
     public string? Reason { get; init; }
+    /// <summary>Why the record was created — write-gate reject, intake
+    /// reject, divergence, group abort. Carried on open records so the
+    /// conflicting device can tell a rights rejection from real
+    /// divergence; preserved on the server entity after resolution
+    /// overwrites <see cref="Reason"/>.</summary>
+    public string? Cause { get; init; }
 }
 
 /// <summary>Server → client: acks and conflict records for a push.</summary>

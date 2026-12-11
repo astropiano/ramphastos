@@ -105,6 +105,12 @@ public class ContractFacts
                     Id = "deadbeef", State = "resolved", Mode = "ours",
                     Reason = "client was right",
                 },
+                new SyncConflict
+                {
+                    Op = "c-93", Agg = "po/7a1", Base = 12, Current = 15,
+                    Id = "beefdead", State = "open",
+                    Cause = "profile has no write right for scope 'obj/4412'",
+                },
             ],
         });
         var c = result.Conflicts[0];
@@ -112,6 +118,9 @@ public class ContractFacts
         c.State.Should().Be("resolved");
         c.Mode.Should().Be("ours");
         c.Reason.Should().Be("client was right");
+        var open = result.Conflicts[1];
+        open.Cause.Should().Be("profile has no write right for scope 'obj/4412'");
+        open.Reason.Should().BeNull("open records carry Cause, not Reason");
     }
 
     [Fact]
