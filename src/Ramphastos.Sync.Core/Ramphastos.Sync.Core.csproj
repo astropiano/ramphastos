@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Durable-sync merge engine: diff composition, path-set conflict detection, and rights-aware three-way merge over the shared Ramphastos patch layer.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Ramphastos.Patch\Ramphastos.Patch.csproj" />
+  </ItemGroup>
+
+</Project>

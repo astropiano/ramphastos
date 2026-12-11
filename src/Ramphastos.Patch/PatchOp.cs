@@ -1,6 +1,6 @@
 using System.Text.Json.Nodes;
 
-namespace Ramphastos.Protocol;
+namespace Ramphastos.Patch;
 
 /// <summary>
 /// One operation in a patch batch. RFC 6902 ops (add/remove/replace/move/copy)

@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using TotalSerializer.Configuration;
 using Ramphastos.Protocol;
 using TsSerializer = TotalSerializer.TotalSerializer;
+using Ramphastos.Patch;
 
 namespace Ramphastos.Core;
 

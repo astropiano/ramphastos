@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<flows>
+  <flow name="ramphastos session protocol e2e" adapter="ramphastos">
+    <description>
+      Drive a real Ramphastos server through the ramphastos-client library:
+      hello handshake + snapshot, command invokes, patch replication,
+      collection ops, write intents, viewer role, resume + replay.
+      Mirrors examples/hello-world/e2e.mjs as discrete flow steps.
+    </description>
+    <scenarios>
+      <scenario name="ramphastos-example" service="api" adapter="ramphastos"/>
+    </scenarios>
+    <steps>
+      <step adapter="ramphastos" action="connect" desc="hello handshake + initial snapshot">
+        <assertions>
+          <assert that="exitCode" value="0"/>
+          <assert that="contains" value="PASS  session id assigned"/>
+          <assert that="contains" value="PASS  role is controller"/>
+          <assert that="contains" value="PASS  snapshot: count=0"/>
+          <assert that="contains" value="PASS  snapshot: ServerOnly absent"/>
+        </assertions>
+      </step>
+      <step adapter="ramphastos" action="commands" desc="command invokes + return values">
+        <assertions>
+          <assert that="exitCode" value="0"/>
+          <assert that="contains" value="PASS  increment(5)"/>
+          <assert that="contains" value="PASS  decrement"/>
+          <assert that="contains" value="PASS  echo returns value"/>
+        </assertions>
+      </step>
+      <step adapter="ramphastos" action="items" desc="collection ops replicate">
+        <assertions>
+          <assert that="exitCode" value="0"/>
+          <assert that="contains" value="PASS  addItem"/>
+          <assert that="contains" value="PASS  items content"/>
+          <assert that="contains" value="PASS  clearItems"/>
+        </assertions>
+      </step>
+      <step adapter="ramphastos" action="write-intent" desc="property write intent round-trip">
+        <assertions>
+          <assert that="exitCode" value="0"/>
+          <assert that="contains" value="PASS  write intent"/>
+        </assertions>
+      </step>
+      <step adapter="ramphastos" action="viewer" desc="viewer role: receives patches, invoke rejected">
+        <assertions>
+          <assert that="exitCode" value="0"/>
+          <assert that="contains" value="PASS  viewer joined same session"/>
+          <assert that="contains" value="PASS  viewer receives controller's patch"/>
+          <assert that="contains" value="PASS  viewer invoke rejected"/>
+        </assertions>
+      </step>
+      <step adapter="ramphastos" action="reconnect" desc="resume + seq-log replay">
+        <assertions>
+          <assert that="exitCode" value="0"/>
+          <assert that="contains" value="PASS  resume same session"/>
+          <assert that="contains" value="PASS  replayed state intact"/>
+          <assert that="contains" value="PASS  invoke works after resume"/>
+        </assertions>
+      </step>
+    </steps>
+  </flow>
+</flows>

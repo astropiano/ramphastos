@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Ramphastos.Protocol;
+using Ramphastos.Patch;
 
 namespace Ramphastos.Core;
 
