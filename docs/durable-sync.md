@@ -258,6 +258,13 @@ state) and the declared scope re-checks `MayWrite`. An untagged create
 journals `scope=null` — which broadcasts to every replica in the tenant.
 Hosts with scoped data must tag every created aggregate.
 
+Wire identity beats doc identity: when the handler stages entities it
+must pin the entity key to the id inside `Op.Agg` and the tenant to the
+ambient `request.Tenant` — never to ids or tenant fields carried inside
+the pushed document. A mapper that mints an id on empty desyncs the
+entity row from its journal key; a doc-carried tenant lets a push write
+into a foreign tenant.
+
 Aggregate identity is append-once: a tombstone ends the incarnation.
 Aggregate ids are expected never to be reused — replay still resumes
 after the last tombstone so a reused id yields its latest incarnation

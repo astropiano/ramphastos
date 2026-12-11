@@ -42,6 +42,12 @@ public abstract record IntakeVerdict
 /// handler owns validation and stages the domain effect. Called inside the
 /// intake unit of work: stage entity changes on <see cref="SyncIntakeRequest.Db"/>
 /// WITHOUT calling SaveChanges; post semantic ops via <see cref="SyncIntakeRequest.Capture"/>.
+/// <para>Wire-derived identity beats doc-derived: when staging entities, pin
+/// the entity key to the aggregate in <c>Op.Agg</c> and the tenant to
+/// <c>request.Tenant</c> — never trust ids or tenant fields carried inside
+/// the pushed diff's document. A mapper that mints an id on empty desyncs
+/// the entity from the journal key, and a doc-carried tenant lets a push
+/// write into a foreign tenant.</para>
 /// </summary>
 public interface ISyncIntakeHandler
 {

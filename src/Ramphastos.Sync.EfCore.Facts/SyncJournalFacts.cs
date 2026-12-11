@@ -62,6 +62,33 @@ public abstract class SyncJournalFactsBase
     }
 
     [SkippableFact]
+    public async Task Update_with_owned_member_writes_no_phantom_diff()
+    {
+        await using var h = CreateHost();
+        var wo = new WorkOrder { Title = "a" };
+        h.Db.Orders.Add(wo);
+        await h.Db.SaveChangesAsync();
+
+        // Owned-type members are separate tracked entries — the before doc
+        // must come from the journal, not EF OriginalValues, or every update
+        // phantom-adds the whole owned subtree.
+        wo.Title = "b";
+        await h.Db.SaveChangesAsync();
+
+        SyncHost.Ops(h.Journal[1]).Should().ContainSingle()
+            .Which.Path.Should().Be("/title",
+                "an unchanged owned subtree must not emit any op");
+
+        // And a genuine owned-member change still diffs down to its leaf.
+        wo.Status.Code = "closed";
+        await h.Db.SaveChangesAsync();
+
+        SyncHost.Ops(h.Journal[2]).Should().ContainSingle().Which
+            .Should().Match<PatchOp>(o => o.Op == PatchOp.Replace
+                && o.Path == "/status/code" && o.Value!.GetValue<string>() == "closed");
+    }
+
+    [SkippableFact]
     public async Task Delete_writes_tombstone()
     {
         await using var h = CreateHost();

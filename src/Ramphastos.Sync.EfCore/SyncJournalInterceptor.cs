@@ -13,7 +13,9 @@ namespace Ramphastos.Sync.EfCore;
 /// Drains the ChangeTracker inside SaveChanges: each covered entity is mapped
 /// through its <see cref="ISyncProjection"/> and written as a sync_journal row
 /// in the same transaction — rollback leaves no journal. Modified entities
-/// diff original-values projection vs. current projection; deletes write
+/// diff the aggregate's last projected journal doc vs. current projection
+/// (EF original values can't be trusted: owned-type members live in
+/// separate tracked entries); deletes write
 /// tombstones; ambient <see cref="ISyncOpCapture"/> ops and group markers are
 /// drained into the same save.
 /// </summary>
@@ -77,10 +79,27 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                  .ToList())
             stale.State = EntityState.Detached;
 
+        // Owned members are separate tracked entries — an owner whose only
+        // change sits in an owned subtree reports Unchanged. Map each dirty
+        // owned entry back to its owner (the ownership FK shares the owner's
+        // key) so its update still journals.
+        var dirtyOwners = new HashSet<object>();
+        foreach (var owned in ctx.ChangeTracker.Entries()
+                     .Where(e => e.Metadata.IsOwned()
+                         && e.State is EntityState.Added or EntityState.Modified))
+        {
+            var fk = owned.Metadata.FindOwnership();
+            var owner = fk is null ? null : ctx.ChangeTracker.Entries()
+                .FirstOrDefault(o => o.Metadata == fk.PrincipalEntityType
+                    && KeyEquals(o, owned, fk));
+            if (owner is not null) dirtyOwners.Add(owner.Entity);
+        }
+
         var jobs = capture?.SuppressEntityRows == true
             ? []
             : ctx.ChangeTracker.Entries()
-                .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+                .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted
+                    || dirtyOwners.Contains(e.Entity))
                 .Select(e => (Entry: e, Projection: _projections.GetValueOrDefault(e.Entity.GetType())))
                 .Where(x => x.Projection is not null)
                 .ToList();
@@ -101,6 +120,25 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
         var next = (asyncQuery ? await seqQuery.ToListAsync(ct) : seqQuery.ToList())
             .ToDictionary(m => m.Key, m => (m.Max ?? 0L) + 1);
 
+        // Modified jobs diff against the aggregate's last projected doc —
+        // replayed from the journal, not projected from OriginalValues:
+        // owned-type members are separate tracked entries, so ToObject()
+        // leaves them empty and every update would phantom-add the owned
+        // subtrees.
+        var modifiedAggs = jobs.Where(j => j.Entry.State
+                is not (EntityState.Added or EntityState.Deleted))
+            .Select(j => j.Projection!.AggregateOf(j.Entry.Entity).Value).ToHashSet();
+        var beforeDocs = new Dictionary<string, JsonObject>();
+        if (modifiedAggs.Count > 0)
+        {
+            var rowsQuery = journal.Where(j => j.Tenant == tenant
+                && j.Kind == SyncJournalKind.Data && modifiedAggs.Contains(j.Aggregate))
+                .OrderBy(j => j.AggregateSeq);
+            var rows = asyncQuery ? await rowsQuery.ToListAsync(ct) : rowsQuery.ToList();
+            foreach (var g in rows.GroupBy(r => r.Aggregate))
+                beforeDocs[g.Key] = ReplayRows(g.ToList());
+        }
+
         foreach (var (entry, projection) in jobs)
         {
             var aggregate = projection!.AggregateOf(entry.Entity);
@@ -116,7 +154,7 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 var after = projection.Project(entry.Entity);
                 diff = entry.State == EntityState.Added
                     ? [new PatchOp { Op = PatchOp.Add, Path = "", Value = after }]
-                    : TryProjectOriginal(projection, entry) is { } before
+                    : beforeDocs.TryGetValue(aggregate.Value, out var before)
                         ? JsonDiffer.Diff(before, after)
                         : [new PatchOp { Op = PatchOp.Replace, Path = "", Value = after }];
                 if (diff.Length == 0) continue;
@@ -154,9 +192,27 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
         }
     }
 
-    private static JsonNode? TryProjectOriginal(ISyncProjection projection, EntityEntry entry)
+    /// <summary>Does the owned entry carry the owner's key? (The ownership FK
+    /// equals the principal key value-for-value.)</summary>
+    private static bool KeyEquals(EntityEntry owner, EntityEntry owned,
+        Microsoft.EntityFrameworkCore.Metadata.IForeignKey fk)
     {
-        try { return projection.Project(entry.OriginalValues.ToObject()); }
-        catch (Exception) { return null; }
+        for (var i = 0; i < fk.Properties.Count; i++)
+            if (!Equals(owned.Property(fk.Properties[i].Name).CurrentValue,
+                    owner.Property(fk.PrincipalKey.Properties[i].Name).CurrentValue))
+                return false;
+        return true;
+    }
+
+    /// <summary>Replay committed journal rows into the last projected document
+    /// — mirrors SyncJournalStore.ReplayAsync: resume after the last tombstone.</summary>
+    private static JsonObject ReplayRows(List<SyncJournalEntry> rows)
+    {
+        var doc = new JsonObject();
+        foreach (var row in rows.Skip(rows.FindLastIndex(r => r.Tombstone) + 1))
+            foreach (var op in JsonSerializer.Deserialize<PatchOp[]>(
+                         row.Diff, SyncMessageSerializer.Options) ?? [])
+                JsonPatchApplier.Apply(doc, op);
+        return doc;
     }
 }
