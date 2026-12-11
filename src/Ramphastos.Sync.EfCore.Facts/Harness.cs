@@ -14,8 +14,16 @@ public sealed class WorkOrder
     public string Title { get; set; } = "";
     public int Qty { get; set; }
     public string? Note { get; set; }
+    /// <summary>Owned type — a separate tracked EF entry: OriginalValues
+    /// on the owner can't see it (the phantom-diff case).</summary>
+    public WorkOrderStatus Status { get; set; } = new();
     /// <summary>Not part of the synced DTO — changes must not emit journal rows.</summary>
     public string? InternalNote { get; set; }
+}
+
+public sealed class WorkOrderStatus
+{
+    public string Code { get; set; } = "open";
 }
 
 public sealed class AppDb(DbContextOptions<AppDb> options) : DbContext(options)
@@ -25,7 +33,11 @@ public sealed class AppDb(DbContextOptions<AppDb> options) : DbContext(options)
 
     protected override void OnModelCreating(ModelBuilder mb)
     {
-        mb.Entity<WorkOrder>(e => e.HasKey(x => x.Id));
+        mb.Entity<WorkOrder>(e =>
+        {
+            e.HasKey(x => x.Id);
+            e.OwnsOne(x => x.Status);
+        });
         mb.AddSyncJournal();
     }
 }
@@ -56,6 +68,7 @@ public sealed class SyncHost : IAsyncDisposable
             ["title"] = wo.Title,
             ["qty"] = wo.Qty,
             ["note"] = wo.Note,
+            ["status"] = new JsonObject { ["code"] = wo.Status.Code },
         });
 
     public static SyncHost Create(Action<DbContextOptionsBuilder> configure)
