@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Ramphastos.Sync.Core;
 using Ramphastos.Sync.EfCore;
 using Ramphastos.Sync.Protocol;
 using Xunit;
@@ -87,6 +88,30 @@ public abstract class SyncSecurityFactsBase
             .Should().BeEmpty();
         page.Ops.Should().ContainSingle();
         page.Last.Should().BeTrue();
+    }
+
+    [SkippableFact]
+    public async Task Resync_request_emits_floor_for_visible_scopes_only()
+    {
+        await using var h = CreateHost();
+        await using var s = h.Scope();
+        s.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        s.Db.Orders.AddRange(
+            new WorkOrder { Title = "w", Dept = "a" },
+            new WorkOrder { Title = "hidden", Dept = "hidden" });
+        await s.Db.SaveChangesAsync();
+
+        var page = await s.Pull.PullAsync(new SyncPullMessage
+        {
+            Device = "d1",
+            Resync = ["dept/a", "dept/hidden"],
+        });
+        var caps = page.Capability.Where(c => c.Op == CapabilityOpKind.Resync).ToList();
+        caps.Should().ContainSingle(c => c.Scope == "dept/a");
+        caps.Should().NotContain(c => c.Scope == "dept/hidden",
+            "repair requests are rights-filtered like every other delivery");
+        caps[0].Meta!["from_seq"]!.GetValue<long>().Should().Be(0);
     }
 }
 

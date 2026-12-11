@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -140,6 +141,78 @@ public class SqliteSyncClientFacts : IAsyncLifetime
             "the resync's rewind commit clears the coverage flag");
         (await h.Client.GetAsync(new AggregateKey($"wo/{woX.Id}")))
             .Doc["title"]!.GetValue<string>().Should().Be("newscope");
+    }
+
+    [Fact]
+    public async Task Apply_failure_requests_resync_and_repairs_replica()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        var wo = await h.SeedServer("base", dept: "a");
+        var wo2 = await h.SeedServer("sibling", dept: "a");
+        await h.Client.PullAllAsync();
+        var agg = new AggregateKey($"wo/{wo.Id}");
+        var sibling = new AggregateKey($"wo/{wo2.Id}");
+
+        // Corrupt the replica base — an array doc makes every member op's
+        // Set(int.Parse(key)) throw: the legacy client's poison-delta analog.
+        var r = (await h.Store.GetReplicaAsync(agg.ToString()))!;
+        await h.Store.PutReplicaAsync(new ClientReplica
+        {
+            Aggregate = r.Aggregate,
+            Scope = r.Scope,
+            BaseSeq = r.BaseSeq,
+            Doc = "[]",
+        });
+
+        // A server update delivers a `replace /title` op that cannot apply.
+        wo.Title = "repaired";
+        wo2.Title = "sibling-updated";
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAllAsync();
+
+        // The repair replay rebuilt the aggregate whole — both the failed
+        // op's effect and the sibling's clean update are present.
+        var rep = JsonNode.Parse(
+            (await h.Store.GetReplicaAsync(agg.ToString()))!.Doc)!;
+        rep["title"]!.GetValue<string>().Should().Be("repaired");
+        JsonNode.Parse((await h.Store.GetReplicaAsync(sibling.ToString()))!.Doc)!
+            ["title"]!.GetValue<string>().Should().Be("sibling-updated");
+        (await h.Store.GetUncoveredScopesAsync()).Should().BeEmpty(
+            "the repair resync clears the scope's flag");
+        var conflicts = await h.Store.GetConflictsAsync();
+        conflicts.Should().Contain(c =>
+            c.State == ClientConflictStates.RepairFailed && c.Aggregate == agg.ToString());
+        rep.ToJsonString().Should().Be(
+            (await h.ServerReplay(agg.ToString())).ToJsonString(),
+            "replica converges byte-identical to the journal replay");
+    }
+
+    [Fact]
+    public async Task ResyncScope_replays_scope_from_its_floor()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        var wo = await h.SeedServer("base", dept: "a");
+        await h.Client.PullAllAsync();
+        var agg = new AggregateKey($"wo/{wo.Id}");
+
+        // Corrupt the replica, then ask for the scope's replay directly —
+        // the legacy client's resync-request analog.
+        var r = (await h.Store.GetReplicaAsync(agg.ToString()))!;
+        await h.Store.PutReplicaAsync(new ClientReplica
+        {
+            Aggregate = r.Aggregate, Scope = r.Scope,
+            BaseSeq = r.BaseSeq, Doc = "[]",
+        });
+        await h.Client.ResyncScopeAsync("dept/a");
+
+        var rep = JsonNode.Parse(
+            (await h.Store.GetReplicaAsync(agg.ToString()))!.Doc)!;
+        rep["title"]!.GetValue<string>().Should().Be("base",
+            "the replayed root add rebuilds the replica whole");
     }
 
     [Fact]

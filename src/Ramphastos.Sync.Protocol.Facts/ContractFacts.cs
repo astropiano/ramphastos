@@ -28,6 +28,17 @@ public class ContractFacts
         }).Should().BeOfType<SyncPullMessage>();
 
     [Fact]
+    public void Pull_resync_scopes_round_trip()
+    {
+        var back = (SyncPullMessage)RoundTrip(new SyncPullMessage
+        {
+            Device = "dev_1", Profile = 3, Cursor = 18422,
+            Resync = ["dept/a", "dept/b"],
+        });
+        back.Resync.Should().BeEquivalentTo("dept/a", "dept/b");
+    }
+
+    [Fact]
     public void Page_round_trips()
     {
         var page = new SyncPageMessage

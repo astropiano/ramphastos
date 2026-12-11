@@ -27,6 +27,13 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     /// <summary>Device identity sent on every pull/push.</summary>
     public required string Device { get; init; }
 
+    /// <summary>Scopes owed a repair replay — set on apply failure, sent as
+    /// resync requests on the next pull. In-memory intent; the durable part
+    /// is the store's uncovered flag.</summary>
+    private readonly HashSet<string> _repairScopes = [];
+    /// <summary>An unscoped op failed — only a full rewind can rebuild.</summary>
+    private bool _repairAll;
+
     /// <summary>Base + pending view of one aggregate.</summary>
     public async Task<MergedView> GetAsync(AggregateKey aggregate, CancellationToken ct = default)
     {
@@ -79,11 +86,13 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
 
     /// <summary>
     /// Pull one page and apply it: capability ops first (grant/revoke/
-    /// profile-bump — revoke purges), then data ops onto replica bases.
-    /// Inbound diffs colliding with pending local ops move those ops to the
-    /// conflict queue. Loop until <c>Last</c> to drain the journal.
+    /// profile-bump/resync — revoke purges, resync repairs), then data ops
+    /// onto replica bases. Inbound diffs colliding with pending local ops
+    /// move those ops to the conflict queue. <paramref name="resync"/> asks
+    /// the server for those scopes' replay floors (repair requests).
     /// </summary>
-    public async Task<SyncPageMessage> PullAsync(CancellationToken ct = default)
+    public async Task<SyncPageMessage> PullAsync(
+        IEnumerable<string>? resync = null, CancellationToken ct = default)
     {
         var (version, _) = await store.GetProfileAsync(ct);
         var page = await transport.PullAsync(new SyncPullMessage
@@ -91,6 +100,7 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
             Device = Device,
             Profile = version,
             Cursor = await store.GetCursorAsync(ct),
+            Resync = resync?.ToList(),
         }, ct);
         await ApplyPageAsync(page, ct);
         return page;
@@ -98,13 +108,55 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
 
     /// <summary>Pull until the journal is drained — a resyncing scope rewinds
     /// the cursor below the page just delivered, so "last page" alone is not
-    /// the convergence test.</summary>
+    /// the convergence test. Then run bounded repair rounds: held scopes
+    /// still flagged uncovered owe a replay (apply-failure repair).</summary>
     public async Task PullAllAsync(CancellationToken ct = default)
+    {
+        await PullUntilDrained(null, ct);
+        const int maxRepairRounds = 3;
+        for (var round = 0; round < maxRepairRounds; round++)
+        {
+            var (_, scopes) = await store.GetProfileAsync(ct);
+            var owed = scopes.Intersect(await store.GetUncoveredScopesAsync(ct))
+                .Union(_repairScopes).ToList();
+            if (owed.Count == 0 && !_repairAll) return;
+            _repairScopes.Clear();
+            if (_repairAll)
+            {
+                _repairAll = false;
+                // Unscoped failure — replay everything; every flag is
+                // covered by the from-zero replay.
+                await store.ResyncFromAsync(0,
+                    await store.GetUncoveredScopesAsync(ct), ct);
+            }
+            await PullUntilDrained(owed, ct);
+        }
+    }
+
+    /// <summary>Explicit repair of one scope — mark it uncovered and request
+    /// its replay floor; the whole scope history replays below the cursor,
+    /// rebuilding corrupt replicas. The legacy client's resync-request analog.</summary>
+    public async Task ResyncScopeAsync(string scope, CancellationToken ct = default)
+    {
+        // Replicas in the scope replay from their root adds — their
+        // BaseSeqs vouch only for ops applied to healthy docs.
+        foreach (var r in (await store.GetReplicasAsync(ct))
+            .Where(r => r.Scope == scope && r.BaseSeq != 0))
+        {
+            r.BaseSeq = 0;
+            await store.PutReplicaAsync(r, ct);
+        }
+        await store.MarkUncoveredAsync([scope], ct);
+        await PullUntilDrained([scope], ct);
+    }
+
+    private async Task PullUntilDrained(IEnumerable<string>? resync,
+        CancellationToken ct)
     {
         SyncPageMessage page;
         do
         {
-            page = await PullAsync(ct);
+            page = await PullAsync(resync, ct);
         }
         while (!page.Last || await store.GetCursorAsync(ct) < page.To);
     }
@@ -186,11 +238,30 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
         // purged (or never-seen) base and corrupt it.
         var rewinding = resync.Where(kv => kv.Value < page.From)
             .Select(kv => kv.Key).ToHashSet();
+        // Apply failure (corrupt replica base): queue a repair — the scope is
+        // marked uncovered durably and its remaining ops this page are
+        // skipped; the repair pass replays it from the scope floor.
+        var failedScopes = new HashSet<string>();
+        var failedAggs = new HashSet<string>();
         foreach (var op in page.Ops)
         {
-            if (op.Scope is { } scope && (dropped.Contains(scope) || rewinding.Contains(scope)))
+            if (op.Scope is { } scope && (dropped.Contains(scope)
+                    || rewinding.Contains(scope) || failedScopes.Contains(scope)))
                 continue;
-            await ApplyDataOpAsync(op, ct);
+            if (op.Scope is null && failedAggs.Contains(op.Agg)) continue;
+            try
+            {
+                await ApplyDataOpAsync(op, ct);
+            }
+            catch (ReplicaApplyException e)
+            {
+                if (await RequestRepairAsync(e.Op, e, ct) is { } failed)
+                {
+                    failedScopes.Add(failed);
+                    uncovered.Add(failed);
+                }
+                else failedAggs.Add(e.Op.Agg);
+            }
         }
         // Cursor commit: regress to the resync floor FIRST, then advance —
         // a kill between the two store writes must leave the cursor at (or
@@ -268,6 +339,22 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
                 dropped.Add(cap.Scope);
                 await PurgeScopeAsync(cap.Scope, uncovered, ct);
                 break;
+            case CapabilityOpKind.Resync:
+                // Server answer to a repair request: from_seq is the scope's
+                // replay floor. Below the cursor → rewind and replay; at or
+                // above → coverage is already inbound — clear the flag.
+                if (cap.Meta?["from_seq"]?.GetValue<long>() is { } repairFloor)
+                {
+                    if (repairFloor < cursor)
+                    {
+                        resync[cap.Scope] = repairFloor;
+                    }
+                    else if (uncovered.Remove(cap.Scope))
+                    {
+                        await store.ResyncFromAsync(cursor, [cap.Scope], ct);
+                    }
+                }
+                break;
         }
     }
 
@@ -341,12 +428,77 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
         }
 
         replica ??= new ClientReplica { Aggregate = op.Agg, Doc = "{}" };
-        var doc = (JsonObject)JsonNode.Parse(replica.Doc)!;
-        foreach (var o in op.Diff) JsonPatchApplier.Apply(doc, o);
-        replica.Doc = doc.ToJsonString();
+        JsonObject? doc;
+        try
+        {
+            doc = JsonNode.Parse(replica.Doc) as JsonObject;
+            foreach (var o in op.Diff)
+            {
+                // A root add/replace discards the base outright — never
+                // consults it, which is what lets a repair replay rebuild a
+                // corrupt (or wrong-typed) replica. A member op with no
+                // object base is the poison-delta case: repair replays the
+                // scope from its floor.
+                if (o.Op is PatchOp.Add or PatchOp.Replace && o.Path is "" or "/"
+                    && o.Value is JsonObject root)
+                    doc = (JsonObject)root.DeepClone();
+                else
+                    JsonPatchApplier.Apply(
+                        doc ?? throw new JsonPatchApplier.JsonPatchException(o.Path), o);
+            }
+        }
+        // Only the in-memory apply is inside the try — store faults (a dead
+        // store, a fuzz kill) propagate instead of faking corruption.
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            throw new ReplicaApplyException(op, e);
+        }
+        if (doc is not null) replica.Doc = doc.ToJsonString();
         replica.BaseSeq = op.Seq;
         replica.Scope = op.Scope;
         await store.PutReplicaAsync(replica, ct);
+    }
+
+    /// <summary>Distinguishes an in-memory patch-apply failure (poison op on
+    /// a corrupt base) from store faults — only the former triggers repair.</summary>
+    private sealed class ReplicaApplyException(PageOp op, Exception inner)
+        : Exception($"apply failed for {op.Agg}@{op.Seq}: {inner.Message}", inner)
+    {
+        public PageOp Op { get; } = op;
+    }
+
+    /// <summary>Poison-op repair (the legacy client's resync-on-apply-failure):
+    /// the aggregate's BaseSeq is reset so its replayed history re-applies
+    /// from the root add, its scope is durably flagged uncovered + queued as
+    /// a repair pull, and the failure lands in the conflict queue. Returns
+    /// the scope the repair replays (null → a full rewind is owed).</summary>
+    private async Task<string?> RequestRepairAsync(PageOp op, Exception e,
+        CancellationToken ct)
+    {
+        var replica = await store.GetReplicaAsync(op.Agg, ct);
+        var repairScope = op.Scope ?? replica?.Scope;
+        // The replica's BaseSeq vouches only for ops applied to a healthy
+        // doc — reset it so the replay re-applies this aggregate's history.
+        if (replica is not null && replica.BaseSeq != 0)
+        {
+            replica.BaseSeq = 0;
+            await store.PutReplicaAsync(replica, ct);
+        }
+        if (repairScope is null) _repairAll = true;
+        else
+        {
+            await store.MarkUncoveredAsync([repairScope], ct);
+            _repairScopes.Add(repairScope);
+        }
+        await store.AddConflictAsync(new ClientConflict
+        {
+            OpId = $"repair-{op.Agg}-{op.Seq}",
+            Aggregate = op.Agg,
+            ClientDiff = Serialize(op.Diff),
+            State = ClientConflictStates.RepairFailed,
+            Reason = e.Message,
+        }, ct);
+        return repairScope;
     }
 
     private async Task<List<ClientOutboxOp>> PendingForAsync(string aggregate, CancellationToken ct) =>

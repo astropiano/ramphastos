@@ -59,6 +59,8 @@ public static class ClientConflictStates
     public const string Revoked = "revoked";
     /// <summary>Server resolution outcome (DS5).</summary>
     public const string Resolved = "resolved";
+    /// <summary>Inbound op failed to apply (corrupt base) — repair resync requested.</summary>
+    public const string RepairFailed = "repair-failed";
 }
 
 /// <summary>A conflict the client must surface: both diffs verbatim.</summary>

@@ -22,6 +22,9 @@ public static class CapabilityOpKind
     public const string Grant = "grant";
     public const string Revoke = "revoke";
     public const string ProfileBump = "profile-bump";
+    /// <summary>Server answer to a client repair request — carries
+    /// meta.from_seq with the scope's resync floor; never journaled.</summary>
+    public const string Resync = "resync";
 }
 
 /// <summary>
@@ -45,6 +48,9 @@ public sealed record SyncPullMessage : SyncMessage
     public int Profile { get; init; }
     public long Cursor { get; init; }
     public SyncLimits? Limits { get; init; }
+    /// <summary>Scopes the client is repairing — the page answers each with a
+    /// <see cref="CapabilityOpKind.Resync"/> op carrying the scope's floor.</summary>
+    public List<string>? Resync { get; init; }
 }
 
 /// <summary>
