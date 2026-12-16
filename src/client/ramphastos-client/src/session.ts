@@ -410,8 +410,9 @@ export class RamphastosSession {
    * event, but the wire only ever carries the newest args — at most one
    * invoke per `key` per `windowMs`. The window starts on the first call,
    * so under a sustained storm sends are rate-limited rather than deferred
-   * forever; args recorded while a send is pending replace the pending
-   * ones. All callers in a window share the single send's result.
+   * forever; args recorded while a window is open replace the pending
+   * ones — calls arriving while a send is in-flight open a new window.
+   * All callers in a window share the single send's result.
    */
   private coalesced = new Map<
     string,
@@ -438,6 +439,9 @@ export class RamphastosSession {
       entry = { path, args, waiters: [] };
       this.coalesced.set(key, entry);
       setTimeout(() => {
+        // A transport close already evicted this entry and rejected its
+        // waiters — never send args whose caller was told "rejected".
+        if (this.coalesced.get(key) !== entry) return;
         this.coalesced.delete(key);
         void this.invoke(entry!.path, entry!.args).then(
           (v) => entry!.waiters.forEach((w) => w.resolve(v)),

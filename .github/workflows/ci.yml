@@ -37,6 +37,9 @@ jobs:
           npm ci
           npm run build --workspaces --if-present
 
+      - name: Test all workspaces
+        run: npm test --workspaces --if-present
+
   # Tag a release with `git tag vX.Y.Z && git push --tags` — the tag name is
   # the version for both NuGet and npm packages.
   publish:
