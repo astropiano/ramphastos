@@ -138,6 +138,10 @@ export class RamphastosSession {
       this.pendingStreams.delete(name);
       p.reject(failure);
     }
+    for (const [key, entry] of this.coalesced) {
+      this.coalesced.delete(key);
+      entry.waiters.forEach((w) => w.reject(failure));
+    }
     if (this.intentionalClose) return; // reconnect() will drive the state
     this.setState("closed");
     this.failReady(failure);
@@ -398,6 +402,52 @@ export class RamphastosSession {
         code: "not_connected",
         message: `session is ${this._state}`,
       });
+  }
+
+  /**
+   * Latest-wins coalescing invoke for idempotent, geometry-style commands
+   * (resize claims, viewport hints): callers may fire one per UI layout
+   * event, but the wire only ever carries the newest args — at most one
+   * invoke per `key` per `windowMs`. The window starts on the first call,
+   * so under a sustained storm sends are rate-limited rather than deferred
+   * forever; args recorded while a send is pending replace the pending
+   * ones. All callers in a window share the single send's result.
+   */
+  private coalesced = new Map<
+    string,
+    { path: string; args: unknown[]; waiters: PendingResult[] }
+  >();
+
+  invokeCoalesced(
+    key: string,
+    path: string,
+    args: unknown[] = [],
+    windowMs = 100,
+  ): Promise<unknown> {
+    try {
+      this.ensureReady();
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    let entry = this.coalesced.get(key);
+    if (entry) {
+      // A window is already open — just replace the pending args.
+      entry.path = path;
+      entry.args = args;
+    } else {
+      entry = { path, args, waiters: [] };
+      this.coalesced.set(key, entry);
+      setTimeout(() => {
+        this.coalesced.delete(key);
+        void this.invoke(entry!.path, entry!.args).then(
+          (v) => entry!.waiters.forEach((w) => w.resolve(v)),
+          (e) => entry!.waiters.forEach((w) => w.reject(e)),
+        );
+      }, windowMs);
+    }
+    return new Promise<unknown>((resolve, reject) =>
+      entry!.waiters.push({ resolve, reject }),
+    );
   }
 
   /** Invoke a command path (/vm/<name>) or a write (/props/<name>). */
