@@ -20,18 +20,30 @@
     "directory": "src/client/ramphastos-client"
   },
   "license": "MIT",
-  "keywords": ["sync", "replication", "object-graph", "state-sync", "realtime", "mvvm", "signalr", "websocket", "ramphastos"],
+  "keywords": [
+    "sync",
+    "replication",
+    "object-graph",
+    "state-sync",
+    "realtime",
+    "mvvm",
+    "signalr",
+    "websocket",
+    "ramphastos"
+  ],
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
     "build": "tsc -b",
+    "test": "vitest run",
     "prepack": "npm run build"
   },
   "dependencies": {
     "@microsoft/signalr": "^9.0.6"
   },
   "devDependencies": {
-    "typescript": "^5.8.0"
+    "typescript": "^5.8.0",
+    "vitest": "^5.1.2"
   }
 }
