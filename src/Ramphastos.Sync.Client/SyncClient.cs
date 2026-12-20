@@ -53,9 +53,14 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     /// <summary>Merged views of every replica on this store.</summary>
     public async Task<List<MergedView>> GetAllAsync(CancellationToken ct = default)
     {
+        // Replicas plus outbox-only aggregates — a locally created doc
+        // exists as pending ops before its first replica base exists.
+        var aggregates = (await store.GetReplicasAsync(ct))
+            .Select(r => r.Aggregate)
+            .Union((await store.OutboxAsync(ct)).Select(o => o.Aggregate));
         var views = new List<MergedView>();
-        foreach (var r in await store.GetReplicasAsync(ct))
-            views.Add(await GetAsync(new AggregateKey(r.Aggregate), ct));
+        foreach (var agg in aggregates)
+            views.Add(await GetAsync(new AggregateKey(agg), ct));
         return views;
     }
 
