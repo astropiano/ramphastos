@@ -204,3 +204,46 @@ GET  /sync/conflicts/{id}          → record + base/ours/theirs for the diff vi
   `TerminalCapabilityAsync` scans all capability rows for the page's
   scopes — snapshot/checkpoint materialization and bounded scans are
   roadmap work before production scale.
+
+## 5. Schema evolution (contract epochs)
+
+Journal diffs are path-scoped `PatchOp`s written against a doc-contract
+shape — when tship-contracts evolves while a ship sits offline for
+weeks, the journal must say *which* contract each row was written
+against, and the delivery path must never silently mis-apply one.
+
+**Rule: migrate documents, never diffs.** The journal stays immutable
+at write-time version; migration happens on materialized documents.
+
+- **Epoch = the contracts-manifest aggregate's journal seq.** The host
+  keeps a synced manifest doc (`contracts-manifest/default` in tship);
+  `ISyncContractClock` reads its current seq. Hosts without a manifest
+  return null — every stamp stays null and nothing changes.
+- **`SyncJournalEntry.ContractSeq`** — stamped once per save by the
+  interceptor (capture and intake rows alike).
+- **Wire**: `SyncPullMessage`, `PageOp`, `PushOp` carry `contractSeq`;
+  `v` stays 1 — null means "unmanaged", stamps pass unchecked.
+- **Delivery**: pull rows stamped above `pull.contractSeq` fold into a
+  restamped `add ""` snapshot at the last folded row's seq — the same
+  tombstone+snapshot shape scope transitions use. `IContractMigrator`
+  (optional) normalizes the replayed doc to the declared shape.
+- **Client apply gate**: a stamped-newer diff throws
+  `ContractEpochException` — loud refusal, not mis-application. The
+  manifest aggregate is exempt (it IS the epoch definition) and
+  advances the store epoch mid-page, so a bump's stamped rows in the
+  same page apply. `SyncClient.ContractManifest` opts in.
+- **Writes**: intake refuses `push.contractSeq < server` as a conflict
+  with `cause=contract-upgrade-required` — the data path is fine, the
+  writer is stale. Under additive contract evolution a current-epoch
+  push merges cleanly; epoch bumps require client upgrade.
+- **Client store**: `SyncClientSchema.EnsureAsync` replaces
+  `EnsureCreated` — `PRAGMA user_version` + introspection-gated
+  additive steps (v1→v4), `client_conflicts` PK rebuild preserves
+  rows, NOT NULL columns carry DB defaults. A store-schema change no
+  longer wipes a ship's replica cache.
+
+**Deliberately out**: server-side downcasting to old epochs (lossy —
+ships get the restamped snapshot at the current epoch and must have
+the app to match), diff upcasting (impossible for path ops — that's
+the whole point), compat windows beyond "detect and refuse loudly"
+(the host may add an N/N−1 policy on top of the stamps).

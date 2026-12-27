@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
+using Ramphastos.Patch;
 using Ramphastos.Sync.EfCore;
 using Ramphastos.Sync.Protocol;
 
@@ -13,7 +14,8 @@ namespace Ramphastos.Sync.Server;
 /// rows including filtered-out ones.
 /// </summary>
 public sealed class SyncPullEngine(
-    SyncJournalStore store, ISyncIdentity identity, ISyncProfileProvider profiles)
+    SyncJournalStore store, ISyncIdentity identity, ISyncProfileProvider profiles,
+    IContractMigrator? migrator = null)
 {
     private const int DefaultOps = 500;
 
@@ -85,19 +87,62 @@ public sealed class SyncPullEngine(
                 });
         }
 
-        var ops = page.Where(r => r.Kind is SyncJournalKind.Data or SyncJournalKind.Resolution
-                && profile.Sees(r.Scope))
-            .Select(r => new PageOp
+        // Contract epochs: a data row stamped newer than the client's
+        // manifest seq is not safely diff-deliverable — fold the aggregate's
+        // in-page rows into a restamped add "" snapshot (doc-level migration,
+        // never diffs — same shape as the scope-transition machinery).
+        var restamp = new Dictionary<string, SyncJournalEntry>();
+        foreach (var r in page)
+            if (r.Kind == SyncJournalKind.Data && profile.Sees(r.Scope)
+                && pull.ContractSeq is not null && r.ContractSeq is { } cs
+                && cs > pull.ContractSeq)
+                restamp[r.Aggregate] = r;
+        var snapshots = new Dictionary<string, JsonObject>();
+        foreach (var (agg, newest) in restamp)
+        {
+            var doc = await store.ReplayAsync(
+                identity.Tenant, agg, newest.AggregateSeq, ct);
+            snapshots[agg] = migrator?.Migrate(agg, doc, newest.ContractSeq!.Value)
+                ?? doc;
+        }
+
+        var ops = new List<PageOp>();
+        foreach (var r in page)
+        {
+            if (r.Kind is not (SyncJournalKind.Data or SyncJournalKind.Resolution)
+                || !profile.Sees(r.Scope))
+                continue;
+            if (r.Kind == SyncJournalKind.Data
+                && restamp.TryGetValue(r.Aggregate, out var folded))
+            {
+                // Every in-page row for the aggregate folds into one snapshot
+                // positioned at the last — earlier rows' diffs are inside it,
+                // row ordering keeps the seq monotonic for the client's apply.
+                if (r.AggregateSeq != folded.AggregateSeq) continue;
+                ops.Add(new PageOp
+                {
+                    Agg = r.Aggregate,
+                    Seq = r.AggregateSeq,
+                    Diff = [new PatchOp { Op = PatchOp.Add, Path = "",
+                        Value = snapshots[r.Aggregate] }],
+                    Scope = r.Scope,
+                    ContractSeq = r.ContractSeq,
+                });
+                continue;
+            }
+            ops.Add(new PageOp
             {
                 Agg = r.Aggregate,
                 Seq = r.AggregateSeq,
                 Diff = SyncJournalStore.DeserializeDiff(r).ToList(),
                 Scope = r.Scope,
+                ContractSeq = r.ContractSeq,
                 Resolution = r.Kind == SyncJournalKind.Resolution
                     ? JsonSerializer.Deserialize<SyncResolution>(r.OpMeta ?? "{}",
                         SyncMessageSerializer.Options)
                     : null,
-            }).ToList();
+            });
+        }
 
         var to = page.Count > 0 ? page[^1].Seq : pull.Cursor;
         await store.AdvanceCursorAsync(identity.Tenant, identity.User, pull.Device,

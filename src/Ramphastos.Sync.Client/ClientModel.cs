@@ -46,6 +46,12 @@ public sealed class ClientSyncState
     /// purged scopes. JSON array; doubles as the "which scopes are behind"
     /// observability surface.</summary>
     public string UncoveredScopes { get; set; } = "[]";
+    /// <summary>Contract epoch this replica's manifest is at — the journal
+    /// seq of the host's contracts-manifest aggregate at last apply. Sent on
+    /// pull (server restamps newer diffs as snapshots) and stamped on pushes
+    /// (stale-epoch writes are refused at intake). Null = unmanaged client —
+    /// stamps pass through unchecked.</summary>
+    public long? ContractSeq { get; set; }
 }
 
 /// <summary>States of a queued conflict on the client.</summary>
@@ -111,6 +117,10 @@ public static class SyncClientModelExtensions
         {
             e.ToTable("client_sync_state");
             e.HasKey(x => x.Id);
+            // DB defaults let schema rebuilds copy old rows that lack
+            // NOT NULL columns added after their store's version.
+            e.Property(x => x.Scopes).HasDefaultValue("[]");
+            e.Property(x => x.UncoveredScopes).HasDefaultValue("[]");
         });
         modelBuilder.Entity<ClientConflict>(e =>
         {
@@ -119,6 +129,7 @@ public static class SyncClientModelExtensions
             e.HasIndex(x => x.Id).IsUnique();
             e.HasIndex(x => x.OpId);
             e.HasIndex(x => x.State);
+            e.Property(x => x.Attempts).HasDefaultValue(0);
         });
         return modelBuilder;
     }

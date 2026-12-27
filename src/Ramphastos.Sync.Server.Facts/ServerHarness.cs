@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Ramphastos.Patch;
+using Ramphastos.Sync.Core;
 using Ramphastos.Sync.EfCore;
 
 namespace Ramphastos.Sync.Server.Facts;
@@ -101,6 +102,26 @@ public sealed class TestResolvePolicy : ISyncResolvePolicy
         CancellationToken ct) => Task.FromResult(Allow);
 }
 
+/// <summary>Mutable contract clock for epoch facts.</summary>
+public sealed class TestContractClock : ISyncContractClock
+{
+    public long? Seq { get; set; }
+    public Task<long?> CurrentSeqAsync(string tenant, CancellationToken ct = default) =>
+        Task.FromResult(Seq);
+}
+
+/// <summary>Records restamp migrations for epoch facts.</summary>
+public sealed class TestContractMigrator : IContractMigrator
+{
+    public List<(string Aggregate, long DocSeq)> Calls { get; } = [];
+    public Func<string, JsonObject, long, JsonObject>? On { get; set; }
+    public JsonObject Migrate(string aggregate, JsonObject doc, long docSeq)
+    {
+        Calls.Add((aggregate, docSeq));
+        return On?.Invoke(aggregate, doc, docSeq) ?? doc;
+    }
+}
+
 /// <summary>Scoped host wiring: one DI scope per identity.</summary>
 public sealed class ServerHost : IAsyncDisposable
 {
@@ -120,7 +141,8 @@ public sealed class ServerHost : IAsyncDisposable
 
     private ServerHost(ServiceProvider provider) => _provider = provider;
 
-    public static ServerHost Create(Action<DbContextOptionsBuilder> configure)
+    public static ServerHost Create(Action<DbContextOptionsBuilder> configure,
+        Action<IServiceCollection>? extraServices = null)
     {
         var services = new ServiceCollection();
         services.AddRamphastosSyncServer<SyncDb>();
@@ -138,6 +160,7 @@ public sealed class ServerHost : IAsyncDisposable
             configure(o);
             o.AddInterceptors(new SyncJournalInterceptor(sp.GetServices<ISyncProjection>(), sp));
         });
+        extraServices?.Invoke(services);
         var provider = services.BuildServiceProvider();
         using (var s = provider.CreateScope())
             s.ServiceProvider.GetRequiredService<SyncDb>().Database.EnsureCreated();

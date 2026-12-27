@@ -27,6 +27,14 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     /// <summary>Device identity sent on every pull/push.</summary>
     public required string Device { get; init; }
 
+    /// <summary>Aggregate whose journal seq is the contract epoch — e.g.
+    /// "contracts-manifest/default". When set, applied pages advance the
+    /// store's contract seq to this replica's BaseSeq: pulls then advertise
+    /// the epoch (stale clients get snapshots, not newer diffs) and pushes
+    /// carry it (stale-epoch writes are refused at intake). Null = the
+    /// client doesn't participate in contract epochs.</summary>
+    public string? ContractManifest { get; init; }
+
     /// <summary>Scopes owed a repair replay — set on apply failure, sent as
     /// resync requests on the next pull. In-memory intent; the durable part
     /// is the store's uncovered flag.</summary>
@@ -113,6 +121,7 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
             Profile = version,
             Cursor = await store.GetCursorAsync(ct),
             Resync = resync?.ToList(),
+            ContractSeq = await store.GetContractSeqAsync(ct),
         }, ct);
         await ApplyPageAsync(page, ct);
         return page;
@@ -199,6 +208,7 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     {
         var outbox = await store.OutboxAsync(ct);
         if (outbox.Count == 0) return new SyncResultMessage();
+        var contractSeq = await store.GetContractSeqAsync(ct);
         var result = await transport.PushAsync(new SyncPushMessage
         {
             Device = Device,
@@ -209,6 +219,7 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
                 Base = o.BaseSeq,
                 Group = o.GroupId,
                 Diff = [.. Deserialize(o.Diff)],
+                ContractSeq = contractSeq,
             }).ToList(),
         }, ct);
 
@@ -278,6 +289,12 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
             .Where(c => c.State == ClientConflictStates.RepairFailed
                 && c.OpSeq is not null && c.Attempts > MaxRepairAttempts)
             .Select(c => (c.Aggregate, c.OpSeq!.Value)).ToHashSet();
+        // Contract epoch gate: a diff stamped newer than the manifest we
+        // understand is not safely applicable — refuse loudly instead of
+        // mis-applying paths against a shape we don't know. A conforming
+        // server never sends one (it restamps as a snapshot); a non-
+        // conforming one fails the pull with an upgrade-visible error.
+        var contractSeq = await store.GetContractSeqAsync(ct);
         // Apply failure (corrupt replica base): queue a repair — the scope is
         // marked uncovered durably and its remaining ops this page are
         // skipped; the repair pass replays it from the scope floor.
@@ -290,9 +307,22 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
                 continue;
             if (op.Scope is null && failedAggs.Contains(op.Agg)) continue;
             if (poisoned.Contains((op.Agg, op.Seq))) continue;
+            if (contractSeq is { } mine && op.ContractSeq is { } stamped
+                && stamped > mine && op.Agg != ContractManifest)
+                throw new ContractEpochException(op.Agg, stamped, mine);
             try
             {
                 await ApplyDataOpAsync(op, ct);
+                // A manifest row is exempt from the gate — it IS the epoch
+                // definition, and rows written after its bump arrive stamped
+                // at the new epoch in this very page. Advancing mid-page is
+                // also crash-safe: an abort re-delivers the manifest (deduped
+                // by BaseSeq) and the persisted epoch is already correct.
+                if (op.Agg == ContractManifest && op.Seq > (contractSeq ?? 0))
+                {
+                    contractSeq = op.Seq;
+                    await store.SetContractSeqAsync(op.Seq, ct);
+                }
             }
             catch (ReplicaApplyException e)
             {
@@ -573,3 +603,16 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
 /// a resync ping-pong or stuck-page loop fails fast instead of spinning
 /// until the transport times out.</summary>
 public sealed class SyncPullStuckException(string message) : Exception(message);
+
+/// <summary>An inbound diff is stamped at a contract epoch newer than the
+/// manifest this client understands — the replica must upgrade (or resync
+/// against a conforming server) instead of applying paths against an
+/// unknown document shape.</summary>
+public sealed class ContractEpochException(string aggregate, long stamped, long known)
+    : Exception($"{aggregate}: diff stamped at contract seq {stamped} — "
+        + $"this replica's manifest is at {known}; upgrade required")
+{
+    public string Aggregate { get; } = aggregate;
+    public long Stamped { get; } = stamped;
+    public long Known { get; } = known;
+}

@@ -51,6 +51,10 @@ public sealed record SyncPullMessage : SyncMessage
     /// <summary>Scopes the client is repairing — the page answers each with a
     /// <see cref="CapabilityOpKind.Resync"/> op carrying the scope's floor.</summary>
     public List<string>? Resync { get; init; }
+    /// <summary>The client's contract epoch — journal rows stamped newer are
+    /// delivered as restamped <c>add ""</c> snapshots, not diffs. Null = the
+    /// client doesn't track epochs; every row delivers as journaled.</summary>
+    public long? ContractSeq { get; init; }
 }
 
 /// <summary>
@@ -87,6 +91,10 @@ public sealed record PageOp
     public string? Scope { get; init; }
     /// <summary>Set on resolution-kind rows: the losing op's outcome.</summary>
     public SyncResolution? Resolution { get; init; }
+    /// <summary>The journal row's contract stamp — the manifest seq the diff
+    /// was written against. Clients at an older epoch must not apply it; the
+    /// server restamps such rows as snapshots instead.</summary>
+    public long? ContractSeq { get; init; }
 }
 
 /// <summary>
@@ -112,6 +120,10 @@ public sealed record PushOp
     public long Base { get; init; }
     public string? Group { get; init; }
     public required List<PatchOp> Diff { get; init; }
+    /// <summary>The client's contract epoch when the diff was authored —
+    /// intake refuses ops stamped below the server's clock (a stale-schema
+    /// writer must upgrade, never silently merge). Null = unmanaged client.</summary>
+    public long? ContractSeq { get; init; }
 }
 
 /// <summary>Client → server: drain of the outbox, in priority order.</summary>

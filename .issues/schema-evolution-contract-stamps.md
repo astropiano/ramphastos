@@ -85,50 +85,43 @@ document-level concern at delivery/apply boundaries.
 
 ## Follow-ups
 
-### 1. Client-store migrations (the immediate gap)
+### 1. Client-store migrations (the immediate gap) — **DONE**
 
-`SyncClientDb` uses `EnsureCreated` — zero migration story. Every
-client-schema change today = wipe + full resync over sat-link.
+`SyncClientSchema.EnsureAsync(DbContext)` — `PRAGMA user_version` +
+introspection-gated steps (v2 conflict rebuild to Seq-PK via
+model-driven `GenerateCreateScript`, row-preserving; v3 `OpSeq`/
+`Attempts`; v4 `ContractSeq` on `client_sync_state`). NOT NULL columns
+carry DB defaults (`Attempts=0`, `Scopes/UncoveredScopes='[]'`) so
+rebuilds copy old rows. Hosts call `EnsureAsync` — tship sidecar,
+sync-cli and the facts harness migrated off `EnsureCreated`.
 
-- `SyncClientSchema.EnsureAsync(SyncClientDb)`: read
-  `PRAGMA user_version`; fresh DB → `CREATE TABLE` at current schema,
-  set version. Existing DB → apply ordered additive steps
-  (`PRAGMA table_info` column checks + `ALTER TABLE ADD COLUMN`).
-- Baseline v1 = `39b1962` shape; v2 = `Outcome`/`ServerId` (`6f2971e`),
-  `Seq` key (`f307712`), `UncoveredScopes` (`64761a5`); v3 =
-  `OpSeq`/`Attempts` (`009b8fc`) — history already recoverable from git.
-- Hosts call `EnsureAsync` instead of `EnsureCreatedAsync` (sidecar,
-  WASM host's sqlite provider, test harnesses). Document:
-  additive-only; a destructive store change is a deliberate
-  wipe-and-resync release note.
+### 2. Journal + envelope stamps — **DONE**
 
-### 2. Journal + envelope stamps
+`SyncJournalEntry.ContractSeq` stamped once per save by an
+`ISyncContractClock` resolved from the request scope (null = epochs
+off). `SyncPullMessage`, `PageOp`, `PushOp` carry `ContractSeq`; `V`
+stays 1. tship registers `TshipContractClock` reading the
+`contracts-manifest/default` aggregate's journal seq + both provider
+migrations for the column.
 
-- `SyncJournalEntry.ContractSeq` (long?, default null = pre-stamp
-  history); server EF migration.
-- `PageOp`/`PushOp` gain optional `contractSeq`; `V` stays 1 — absence
-  means "host doesn't do contract epochs."
-- Intake stamps at accept; interceptor stamps captures; pull pages
-  carry the row's stamp through.
+### 3. Apply gate + epoch in pull — **DONE**
 
-### 3. Apply gate + epoch in pull
+`client_sync_state.ContractSeq` (store v4) + `ISyncStore`
+Get/SetContractSeq (Ef + IndexedDB + Fuzz impls). Pull sends it, push
+stamps every op. Gate: `op.ContractSeq > mine && agg != manifest` →
+`ContractEpochException` — loud refusal. The manifest aggregate is
+exempt (it IS the epoch definition) and advances the epoch mid-page —
+a bump's stamped rows arrive in the same page; also crash-safe since
+redelivery dedups on BaseSeq.
 
-- Client stores `manifest_seq` in `client_sync_state` (another
-  store-migration case for follow-up 1, or rides `Scopes`-style JSON
-  field to avoid a column).
-- `Apply`: `entry.ContractSeq > manifestSeq → request resync`, don't
-  apply. Pull request carries the client's epoch so the server can
-  short-circuit into the snapshot path without shipping unusable pages.
+### 4. Epoch-transition delivery — **DONE**
 
-### 4. Epoch-transition delivery
-
-- Server-side: when `pull.contractSeq < journal head's ContractSeq` for
-  visible aggregates → emit `add ""` restamp per affected aggregate
-  (reuse the scope-migration drain in `009b8fc`), then continue paged
-  diffs at the new epoch.
-- Intake rejects pushes stamped below server epoch:
-  `contract-upgrade-required`, distinct from resync — the client's data
-  path is fine, its *writer* is stale.
+Pull engine: data rows stamped above `pull.ContractSeq` fold into a
+restamped `add ""` snapshot at the last folded row's seq — replay +
+optional `IContractMigrator` normalize. Intake refuses
+`op.ContractSeq < server` with `contract-upgrade-required` on the
+conflict's `Cause` — the client's data path is fine, its *writer* is
+stale.
 
 ### 5. Host-side contract discipline (tship, not ramphastos)
 
@@ -140,14 +133,16 @@ client-schema change today = wipe + full resync over sat-link.
 - This is the load-bearing part: stamps without additive-evolution
   discipline are decorative.
 
-### 6. Coverage
+### 6. Coverage — **mostly DONE**
 
-- Fact: stamped journal rows round-trip the stamp through a pull page.
-- Fact: client at lower epoch triggers `add ""` restamp, not diff
-  pages.
-- Fact: push stamped below server epoch → `contract-upgrade-required`.
-- Fact: store migration v1→current preserves replicas/outbox/conflicts
-  on a DB built by `EnsureCreated` at the old shape (build the old
-  schema literally in the test — `CREATE TABLE` v1 — don't trust
-  version-number shortcuts).
-- Fuzz seed: epoch transition mid-session on an interrupted link.
+- Facts: stamp roundtrip through pull pages; restamp-as-snapshot
+  delivery (incl. `IContractMigrator` invocation); unmanaged pulls
+  deliver diffs as journaled; stale-epoch push →
+  `contract-upgrade-required`; current/unmanaged pushes pass;
+  client gate throws `ContractEpochException`; manifest exemption +
+  mid-page epoch advance; push stamping both ways.
+- Store migration: literal v1 `CREATE TABLE` DB → migrated, rows
+  preserved (replica/conflict/state); mid-version DB → only missing
+  columns; fresh → current shape; idempotent.
+- Open: fuzz seed for an epoch transition mid-session on an
+  interrupted link.

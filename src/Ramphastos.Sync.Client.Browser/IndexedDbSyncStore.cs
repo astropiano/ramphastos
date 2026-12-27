@@ -141,6 +141,17 @@ public sealed class IndexedDbSyncStore : ISyncStore
         await Idb.Put(State, Ser(state));
     }
 
+    public async Task<long?> GetContractSeqAsync(CancellationToken ct = default) =>
+        (await GetStateAsync()).ContractSeq;
+
+    public async Task SetContractSeqAsync(long seq, CancellationToken ct = default)
+    {
+        var state = await GetStateAsync();
+        if (state.ContractSeq is { } cur && cur >= seq) return;
+        state.ContractSeq = seq;
+        await Idb.Put(State, Ser(state));
+    }
+
     public async Task<ClientConflict> AddConflictAsync(ClientConflict conflict, CancellationToken ct = default)
     {
         // One row per op — a requeue bumps the attempt count instead of

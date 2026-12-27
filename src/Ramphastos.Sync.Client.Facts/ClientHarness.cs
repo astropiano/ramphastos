@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Ramphastos.Sync.Protocol;
+using Microsoft.Extensions.DependencyInjection;
 using Ramphastos.Sync.Server.Facts;
 
 namespace Ramphastos.Sync.Client.Facts;
@@ -37,20 +38,23 @@ public sealed class ClientHarness : IAsyncDisposable
 
     public static ClientHarness Create(
         Action<DbContextOptionsBuilder> serverConfigure,
-        Action<DbContextOptionsBuilder> clientConfigure)
+        Action<DbContextOptionsBuilder> clientConfigure,
+        string? contractManifest = null,
+        Action<IServiceCollection>? serverServices = null)
     {
-        var server = ServerHost.Create(serverConfigure);
+        var server = ServerHost.Create(serverConfigure, serverServices);
         var scope = server.Scope();
 
         var options = new DbContextOptionsBuilder<SyncClientDb>();
         clientConfigure(options);
         var clientDb = new SyncClientDb(options.Options);
-        clientDb.Database.EnsureCreated();
+        SyncClientSchema.EnsureAsync(clientDb).GetAwaiter().GetResult();
 
         var store = new EfSyncStore(clientDb);
         var client = new SyncClient(store, new LoopbackTransport(scope))
         {
             Device = "dev-1",
+            ContractManifest = contractManifest,
         };
         return new ClientHarness(server, scope, clientDb, store, client);
     }
@@ -118,6 +122,10 @@ public sealed class FaultingStore(ISyncStore inner) : ISyncStore
         inner.GetProfileAsync(ct);
     public Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default) =>
         inner.SetProfileAsync(version, scopes, ct);
+    public Task<long?> GetContractSeqAsync(CancellationToken ct = default) =>
+        inner.GetContractSeqAsync(ct);
+    public Task SetContractSeqAsync(long seq, CancellationToken ct = default) =>
+        inner.SetContractSeqAsync(seq, ct);
     public Task<ClientConflict> AddConflictAsync(ClientConflict conflict, CancellationToken ct = default) =>
         inner.AddConflictAsync(conflict, ct);
     public Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>

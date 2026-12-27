@@ -15,7 +15,8 @@ namespace Ramphastos.Sync.Server;
 /// </summary>
 public sealed class SyncIntakePipeline(
     SyncJournalStore store, ISyncIntakeHandler handler,
-    ISyncIdentity identity, ISyncProfileProvider profiles, SyncOpCapture capture)
+    ISyncIdentity identity, ISyncProfileProvider profiles, SyncOpCapture capture,
+    ISyncContractClock? contractClock = null)
 {
     private DbContext Db => store.Db;
 
@@ -26,6 +27,8 @@ public sealed class SyncIntakePipeline(
     {
         var result = new SyncResultMessage();
         var profile = await profiles.ResolveAsync(identity, 0, ct);
+        var serverContractSeq = contractClock is null ? (long?)null
+            : await contractClock.CurrentSeqAsync(identity.Tenant, ct);
         // The op's posted diff is the canonical journal row — domain effects the
         // handler stages must not echo as second diffs.
         capture.SuppressEntityRows = true;
@@ -55,6 +58,17 @@ public sealed class SyncIntakePipeline(
             // Divergence check — pure reads, nothing staged.
             foreach (var op in pending)
             {
+                // Contract epoch: a write authored against a manifest older
+                // than the server's must not merge — under additive evolution
+                // its paths would apply, but the op was shaped for a contract
+                // it may silently violate. Refuse, never silently corrupt.
+                if (serverContractSeq is { } ss && op.ContractSeq is { } os && os < ss)
+                {
+                    conflicts.Add(ConflictFor(op, [],
+                        $"contract-upgrade-required (client seq {os} < server {ss})",
+                        op.Base, push.Device, null));
+                    continue;
+                }
                 var serverRows = await store.DataRowsSinceAsync(identity.Tenant, op.Agg, op.Base, ct);
                 var serverDiff = serverRows.SelectMany(SyncJournalStore.DeserializeDiff).ToArray();
                 var maxSeq = serverRows.Count > 0 ? serverRows[^1].AggregateSeq

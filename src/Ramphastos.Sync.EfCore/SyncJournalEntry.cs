@@ -37,6 +37,11 @@ public sealed class SyncJournalEntry
     /// <summary>Aggregate delete — a tombstone, not a payload diff.</summary>
     public bool Tombstone { get; set; }
     public string? OpMeta { get; set; }
+    /// <summary>Contract epoch stamp: the host contract manifest's journal
+    /// seq when this row was written — lets a pull tell "diff shaped for a
+    /// contract you know" from "diff written against a newer manifest".
+    /// Null on hosts without contract epochs and on pre-stamp history.</summary>
+    public long? ContractSeq { get; set; }
     public DateTimeOffset Created { get; set; }
     /// <summary>Set by <see cref="SyncJournalInterceptor"/> on rows it staged —
     /// lets a retried SaveChanges drop its previous attempt's rows without

@@ -41,6 +41,14 @@ public interface ISyncStore
     /// resync on redelivery (the reverse order would reopen that hole).</summary>
     Task MarkUncoveredAsync(IEnumerable<string> scopes, CancellationToken ct = default);
 
+    /// <summary>The replica's contract epoch — the manifest aggregate's
+    /// journal seq this client understands. Null = unmanaged (stamps pass
+    /// unchecked). <see cref="SyncClient"/> maintains it when a
+    /// ContractManifest aggregate is configured.</summary>
+    Task<long?> GetContractSeqAsync(CancellationToken ct = default);
+    /// <summary>Advance the contract epoch — only forward moves apply.</summary>
+    Task SetContractSeqAsync(long seq, CancellationToken ct = default);
+
     // Conflict queue.
     /// <summary>One row per op — queueing dedupes on <see cref="ClientConflict.OpId"/>:
     /// a requeue bumps <see cref="ClientConflict.Attempts"/> and refreshes the
@@ -167,6 +175,17 @@ public sealed class EfSyncStore(DbContext db) : ISyncStore
         var state = await GetStateAsync(ct);
         state.ProfileVersion = version;
         state.Scopes = System.Text.Json.JsonSerializer.Serialize(scopes.OrderBy(s => s));
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<long?> GetContractSeqAsync(CancellationToken ct = default) =>
+        (await GetStateAsync(ct)).ContractSeq;
+
+    public async Task SetContractSeqAsync(long seq, CancellationToken ct = default)
+    {
+        var state = await GetStateAsync(ct);
+        if (state.ContractSeq is { } cur && cur >= seq) return;
+        state.ContractSeq = seq;
         await db.SaveChangesAsync(ct);
     }
 

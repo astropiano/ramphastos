@@ -46,6 +46,10 @@ public sealed class FuzzStore(ISyncStore inner, Random rng, double killRate) : I
     { Guard(); return inner.GetProfileAsync(ct); }
     public Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default)
     { Guard(); return inner.SetProfileAsync(version, scopes, ct); }
+    public Task<long?> GetContractSeqAsync(CancellationToken ct = default)
+    { Guard(); return inner.GetContractSeqAsync(ct); }
+    public Task SetContractSeqAsync(long seq, CancellationToken ct = default)
+    { Guard(); return inner.SetContractSeqAsync(seq, ct); }
     public Task<ClientConflict> AddConflictAsync(ClientConflict conflict, CancellationToken ct = default)
     { Guard(); return inner.AddConflictAsync(conflict, ct); }
     public Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default)

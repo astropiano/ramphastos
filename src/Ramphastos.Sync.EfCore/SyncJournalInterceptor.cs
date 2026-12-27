@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Ramphastos.Patch;
+using Ramphastos.Sync.Core;
 using Ramphastos.Sync.Protocol;
 
 namespace Ramphastos.Sync.EfCore;
@@ -71,6 +72,7 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
     private async Task WriteJournal(DbContext ctx, bool asyncQuery, CancellationToken ct)
     {
         var capture = _services?.GetService<SyncOpCapture>();
+        var clock = _services?.GetService<ISyncContractClock>();
 
         // A retried SaveChanges re-enters with the failed attempt's rows still
         // tracked — drop them so seqs re-seed against the committed maxima.
@@ -110,6 +112,10 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
             ?? throw new InvalidOperationException(
                 "Sync journal capture requires a registered ISyncTenant.");
         var journal = ctx.Set<SyncJournalEntry>();
+        // The write-time contract stamp — null when the host has no contract
+        // epochs; one lookup covers every row this save produces.
+        var contractSeq = clock is null ? (long?)null
+            : await clock.CurrentSeqAsync(tenant, ct);
 
         // Seed per-aggregate seq from the journal's current maxima.
         var aggregates = jobs.Select(j => j.Projection!.AggregateOf(j.Entry.Entity).Value)
@@ -166,7 +172,7 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 // old one so old-scope devices drop the stale replica.
                 journal.Add(Row(aggregate,
                     [new PatchOp { Op = PatchOp.Remove, Path = "" }],
-                    tombstone: true, null, null, SyncJournalKind.Data, lastScope));
+                    tombstone: true, null, null, SyncJournalKind.Data, lastScope, contractSeq));
                 diff = [new PatchOp { Op = PatchOp.Add, Path = "",
                     Value = projection.Project(entry.Entity) }];
             }
@@ -181,16 +187,16 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 if (diff.Length == 0) continue;
             }
             journal.Add(Row(aggregate, diff, tombstone, null, null,
-                SyncJournalKind.Data, scope));
+                SyncJournalKind.Data, scope, contractSeq));
         }
         foreach (var op in pending)
             journal.Add(Row(op.Aggregate, op.Diff,
                 tombstone: op.Diff is [{ Op: PatchOp.Remove, Path: "" or "/" }],
-                op.OpId, op.Meta, op.Kind, op.Scope));
+                op.OpId, op.Meta, op.Kind, op.Scope, contractSeq));
 
         SyncJournalEntry Row(Ramphastos.Sync.Core.AggregateKey aggregate,
             IReadOnlyList<PatchOp> ops, bool tombstone, string? opId, JsonNode? meta,
-            string kind, string? scope)
+            string kind, string? scope, long? contractSeq)
         {
             var key = aggregate.Value;
             var seq = next.TryGetValue(key, out var n) ? n : 1L;
@@ -208,6 +214,7 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 OpMeta = (meta ?? capture?.GroupMeta)?.ToJsonString(),
                 Diff = JsonSerializer.Serialize(ops, SyncMessageSerializer.Options),
                 Tombstone = tombstone,
+                ContractSeq = contractSeq,
                 Created = DateTimeOffset.UtcNow,
             };
         }
