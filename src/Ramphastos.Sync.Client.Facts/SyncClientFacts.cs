@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Ramphastos.Patch;
 using Ramphastos.Sync.Core;
+using Ramphastos.Sync.EfCore;
 using Ramphastos.Sync.Protocol;
 using Ramphastos.Sync.Server;
 using Xunit;
@@ -576,5 +577,164 @@ public class SqliteSyncClientFacts : IAsyncLifetime
         await h.Client.PullAsync();
 
         (await h.Store.GetReplicaAsync(agg)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Scope_migrated_aggregate_reaches_new_scope_device()
+    {
+        await using var h = CreateHost();
+        // The device sees only the destination scope — the migration row is
+        // the first row it can ever receive for the aggregate.
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/b" }, FieldWhitelist.All);
+        var wo = await h.SeedServer("migrating", dept: "a");
+        wo.Dept = "b";
+        await h.S.Db.SaveChangesAsync();
+
+        await h.Client.PullAllAsync();
+
+        var doc = JsonNode.Parse(
+            (await h.Store.GetReplicaAsync($"wo/{wo.Id}"))!.Doc)!;
+        doc["title"]!.GetValue<string>().Should().Be("migrating");
+        doc["dept"]!.GetValue<string>().Should().Be("b");
+        (await h.Store.GetConflictsAsync()).Should().BeEmpty(
+            "the journaled snapshot replays whole — no repair needed");
+    }
+
+    [Fact]
+    public async Task Old_scope_device_drops_migrated_aggregate()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        var wo = await h.SeedServer("migrating", dept: "a");
+        await h.Client.PullAllAsync();
+        (await h.Store.GetReplicaAsync($"wo/{wo.Id}")).Should().NotBeNull();
+
+        wo.Dept = "b";
+        await h.S.Db.SaveChangesAsync();
+        await h.Client.PullAllAsync();
+
+        (await h.Store.GetReplicaAsync($"wo/{wo.Id}")).Should().BeNull(
+            "the old-scope tombstone drops the stale replica");
+    }
+
+    [Fact]
+    public async Task Permanently_broken_op_goes_terminal_and_pull_completes()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/b" }, FieldWhitelist.All);
+        // Legacy-style journal (pre-fix): the mid-history diff under dept/b
+        // has no reachable base — replaying the scope can never apply it.
+        var agg = $"wo/{Guid.NewGuid()}";
+        h.S.Db.Journal.AddRange(
+            Row(agg, 1, "dept/a",
+                new PatchOp { Op = PatchOp.Add, Path = "",
+                    Value = new JsonObject { ["title"] = "seed" } }),
+            Row(agg, 2, "dept/b",
+                new PatchOp { Op = PatchOp.Replace, Path = "/ship/id", Value = "moved" }));
+        await h.S.Db.SaveChangesAsync();
+
+        // Drain + 3 repair rounds: the op keeps failing, the queue dedupes to
+        // one row, and the pull still returns — bounded, not a 300s spin.
+        await h.Client.PullAllAsync();
+
+        var conflict = (await h.Store.GetConflictsAsync()).Should().ContainSingle()
+            .Subject;
+        conflict.State.Should().Be(ClientConflictStates.RepairFailed);
+        conflict.Attempts.Should().BeGreaterThan(3);
+        (await h.Store.GetReplicaAsync(agg)).Should().BeNull(
+            "the op never applied — the replica stays absent/divergent");
+        (await h.Store.GetUncoveredScopesAsync()).Should().BeEmpty(
+            "a terminal op must not hold its scope's coverage flag hostage");
+
+        // A later resync re-delivers the op — the poison-pill skips it
+        // outright: no new failure, no new repair request, drain completes.
+        await h.Client.ResyncScopeAsync("dept/b");
+        var after = (await h.Store.GetConflictsAsync()).Should().ContainSingle().Subject;
+        after.Seq.Should().Be(conflict.Seq);
+        after.Attempts.Should().Be(conflict.Attempts, "skipped ops don't fail again");
+        (await h.Store.GetUncoveredScopesAsync()).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Repair_resync_is_requested_once_per_drain()
+    {
+        await using var h = CreateHost();
+        h.S.Profiles.Profile = new SyncProfile(1,
+            new HashSet<string> { "dept/a" }, FieldWhitelist.All);
+        await h.SeedServer("wo", dept: "a");
+        await h.Client.PullAllAsync();
+
+        var transport = new CountingTransport(new LoopbackTransport(h.S));
+        var client = new SyncClient(h.Store, transport) { Device = "dev-1" };
+        await client.ResyncScopeAsync("dept/a");
+
+        // The drain rewinds below the page, so it takes several pulls — but
+        // the resync floor must be requested once: the server re-emits it on
+        // every request carrying pull.Resync, and re-answering would
+        // ping-pong the cursor forever.
+        transport.Pulls.Should().HaveCountGreaterThan(1);
+        transport.Pulls[0].Resync.Should().NotBeNullOrEmpty();
+        transport.Pulls.Skip(1).Should().OnlyContain(p => p.Resync == null || p.Resync.Count == 0);
+    }
+
+    [Fact]
+    public async Task Stalled_pull_fails_fast_instead_of_spinning()
+    {
+        await using var h = CreateHost();
+        var transport = new StuckTransport();
+        var client = new SyncClient(h.Store, transport) { Device = "dev-1" };
+
+        await Assert.ThrowsAsync<SyncPullStuckException>(() => client.PullAllAsync());
+        transport.Pulls.Should().BeLessThanOrEqualTo(6,
+            "the drain bound stops a no-progress pull long before any timeout");
+    }
+
+    private static SyncJournalEntry Row(string agg, long seq, string scope,
+        PatchOp op) => new()
+    {
+        Tenant = "t1",
+        Aggregate = agg,
+        AggregateSeq = seq,
+        Kind = SyncJournalKind.Data,
+        Scope = scope,
+        Diff = System.Text.Json.JsonSerializer.Serialize(new[] { op },
+            SyncMessageSerializer.Options),
+        Created = DateTimeOffset.UtcNow,
+    };
+
+    /// <summary>Transport spy — counts pulls and records which carried
+    /// resync requests.</summary>
+    private sealed class CountingTransport(ISyncTransport inner) : ISyncTransport
+    {
+        public List<SyncPullMessage> Pulls { get; } = [];
+        public Task<SyncPageMessage> PullAsync(SyncPullMessage pull, CancellationToken ct = default)
+        {
+            Pulls.Add(pull);
+            return inner.PullAsync(pull, ct);
+        }
+        public Task<SyncResultMessage> PushAsync(SyncPushMessage push, CancellationToken ct = default) =>
+            inner.PushAsync(push, ct);
+    }
+
+    /// <summary>Never advances — the drain bound must fire.</summary>
+    private sealed class StuckTransport : ISyncTransport
+    {
+        public int Pulls;
+        public Task<SyncPageMessage> PullAsync(SyncPullMessage pull, CancellationToken ct = default)
+        {
+            Pulls++;
+            return Task.FromResult(new SyncPageMessage
+            {
+                Profile = pull.Profile,
+                From = pull.Cursor,
+                To = pull.Cursor,
+                Last = false,
+            });
+        }
+        public Task<SyncResultMessage> PushAsync(SyncPushMessage push, CancellationToken ct = default) =>
+            Task.FromResult(new SyncResultMessage());
     }
 }

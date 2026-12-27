@@ -14,6 +14,8 @@ public sealed class WorkOrder
     public string Title { get; set; } = "";
     public int Qty { get; set; }
     public string? Note { get; set; }
+    /// <summary>Scope source — journal rows carry "dept/{Dept}".</summary>
+    public string? Dept { get; set; }
     /// <summary>Owned type — a separate tracked EF entry: OriginalValues
     /// on the owner can't see it (the phantom-diff case).</summary>
     public WorkOrderStatus Status { get; set; } = new();
@@ -69,7 +71,8 @@ public sealed class SyncHost : IAsyncDisposable
             ["qty"] = wo.Qty,
             ["note"] = wo.Note,
             ["status"] = new JsonObject { ["code"] = wo.Status.Code },
-        });
+        },
+        scope: wo => wo.Dept is null ? null : $"dept/{wo.Dept}");
 
     public static SyncHost Create(Action<DbContextOptionsBuilder> configure)
     {

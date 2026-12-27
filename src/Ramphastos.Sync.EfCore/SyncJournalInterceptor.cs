@@ -129,6 +129,7 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 is not (EntityState.Added or EntityState.Deleted))
             .Select(j => j.Projection!.AggregateOf(j.Entry.Entity).Value).ToHashSet();
         var beforeDocs = new Dictionary<string, JsonObject>();
+        var lastScopes = new Dictionary<string, string?>();
         if (modifiedAggs.Count > 0)
         {
             var rowsQuery = journal.Where(j => j.Tenant == tenant
@@ -136,18 +137,38 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 .OrderBy(j => j.AggregateSeq);
             var rows = asyncQuery ? await rowsQuery.ToListAsync(ct) : rowsQuery.ToList();
             foreach (var g in rows.GroupBy(r => r.Aggregate))
-                beforeDocs[g.Key] = ReplayRows(g.ToList());
+            {
+                var ordered = g.ToList();
+                beforeDocs[g.Key] = ReplayRows(ordered);
+                lastScopes[g.Key] = ordered[^1].Scope;
+            }
         }
 
         foreach (var (entry, projection) in jobs)
         {
             var aggregate = projection!.AggregateOf(entry.Entity);
+            var scope = projection.ScopeOf(entry.Entity);
             var tombstone = false;
             PatchOp[] diff;
             if (entry.State == EntityState.Deleted)
             {
                 tombstone = true;
                 diff = [new PatchOp { Op = PatchOp.Remove, Path = "" }];
+            }
+            else if (entry.State != EntityState.Added
+                && lastScopes.TryGetValue(aggregate.Value, out var lastScope)
+                && lastScope != scope)
+            {
+                // Scope migration: a device holding only the NEW scope never
+                // received the aggregate's history — a mid-history diff would
+                // apply onto nothing and die. Journal a self-contained
+                // snapshot under the new scope, plus a tombstone under the
+                // old one so old-scope devices drop the stale replica.
+                journal.Add(Row(aggregate,
+                    [new PatchOp { Op = PatchOp.Remove, Path = "" }],
+                    tombstone: true, null, null, SyncJournalKind.Data, lastScope));
+                diff = [new PatchOp { Op = PatchOp.Add, Path = "",
+                    Value = projection.Project(entry.Entity) }];
             }
             else
             {
@@ -160,7 +181,7 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                 if (diff.Length == 0) continue;
             }
             journal.Add(Row(aggregate, diff, tombstone, null, null,
-                SyncJournalKind.Data, projection!.ScopeOf(entry.Entity)));
+                SyncJournalKind.Data, scope));
         }
         foreach (var op in pending)
             journal.Add(Row(op.Aggregate, op.Diff,

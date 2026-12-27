@@ -78,14 +78,14 @@ export async function getAll(store: StoreName): Promise<string> {
 
 /** Insert or update a JSON entity; returns the record's key (assigned seq
  * for auto-increment stores — IDB injects it into the stored row). */
-export async function put(store: StoreName, json: string): Promise<number> {
+export async function put(store: StoreName, json: string): Promise<string> {
   const obj = parse(json);
   // Let the key generator assign seq for fresh auto-store rows; the stored
   // row gets the generated key injected at its keyPath.
   if (AUTO_STORES.has(store) && (obj["seq"] === 0 || obj["seq"] === null))
     delete obj["seq"];
   const key = await tx(store, "readwrite", (s) => s.put(obj));
-  return key as number;
+  return String(key);
 }
 
 export async function del(store: StoreName, key: string): Promise<void> {

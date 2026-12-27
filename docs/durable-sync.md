@@ -247,6 +247,18 @@ Drops work the other way: `revoke`, or a scope missing from a
 profile-bump's set, purges the scope's replicas and moves its pending ops
 to the conflict queue.
 
+Scope is stamped per row at capture; a scope *transition* (an entity
+reassigned between scopes) can't journal a bare diff — devices holding
+only the destination scope never received the aggregate's history, so a
+mid-history diff would apply onto nothing. When `ScopeOf(entity)`
+differs from the aggregate's last journaled scope, the interceptor
+writes two rows: a tombstone under the OLD scope (its holders drop the
+stale replica) then a self-contained `add ""` snapshot under the NEW
+scope — every scope's op stream stays replayable for devices that hold
+nothing else. Journals written before this rule stay broken at the
+transition point — the poison-pill bound below is what lets affected
+devices finish their pulls with a reviewable conflict instead.
+
 The same machinery repairs a poison page: a data op that fails to apply
 (corrupt replica base — the legacy client's
 `property-update-failure` case) marks its scope uncovered, resets that
@@ -257,11 +269,24 @@ the server answers each with a synthetic `resync` capability op bearing
 `meta.from_seq` (the scope's floor, rights-filtered through `Sees`),
 the client rewinds, and the whole scope replays — the replayed root
 `add ""` rebuilds the replica outright, so no healthy base is required.
-An unscoped failure requests a full rewind. Rounds are bounded per
-`PullAllAsync` call; a genuinely malformed op leaves the scope flagged
-and the failure visible in the conflict queue rather than looping
-silently. A client can also request a scope repair explicitly via
-`SyncClient.ResyncScopeAsync` — the legacy client's `resync-request`.
+An unscoped failure requests a full rewind. A client can also request a
+scope repair explicitly via `SyncClient.ResyncScopeAsync` — the legacy
+client's `resync-request`.
+
+The loop is bounded three ways, because the first version wasn't and a
+scope-migrated journal turned one unapplyable op into an infinite
+rewind: repair resyncs ride only the FIRST pull of a drain (the server
+re-emits the floor for every request carrying `pull.resync` — resending
+it ping-pongs the cursor); the drain itself fails with
+`SyncPullStuckException` after a run of pages without cursor progress
+(the high-water mark is the progress signal — a rewind legitimately
+regresses); and the conflict queue dedupes on `OpId` — the
+`repair-{agg}-{seq}` key counts `attempts` instead of appending a row
+per failure. Past the repair bound the op is terminal: the queue row
+stays as the review flag, the scope's uncovered flag clears (a
+permanently-broken op must not hold the scope hostage), and replay
+skips it — the pull completes with a divergent-for-review replica
+instead of the whole device hanging on one bad row.
 
 An expired grant delivers nothing — including as the terminal op: the
 superseded revoke stays suppressed, so the client keeps whatever it last

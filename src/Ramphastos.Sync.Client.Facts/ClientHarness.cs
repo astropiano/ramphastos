@@ -118,7 +118,7 @@ public sealed class FaultingStore(ISyncStore inner) : ISyncStore
         inner.GetProfileAsync(ct);
     public Task SetProfileAsync(int version, IEnumerable<string> scopes, CancellationToken ct = default) =>
         inner.SetProfileAsync(version, scopes, ct);
-    public Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default) =>
+    public Task<ClientConflict> AddConflictAsync(ClientConflict conflict, CancellationToken ct = default) =>
         inner.AddConflictAsync(conflict, ct);
     public Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>
         inner.GetConflictsAsync(ct);

@@ -34,6 +34,13 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     /// <summary>An unscoped op failed — only a full rewind can rebuild.</summary>
     private bool _repairAll;
 
+    /// <summary>Consecutive drain pages without cursor progress before the
+    /// pull fails — bounds any resync ping-pong or stuck-page loop.</summary>
+    private const int MaxPullStalls = 4;
+    /// <summary>Repair attempts per op before it is terminal — past the bound
+    /// the op is skipped on replay; the replica stays flagged for review.</summary>
+    private const int MaxRepairAttempts = 3;
+
     /// <summary>Base + pending view of one aggregate.</summary>
     public async Task<MergedView> GetAsync(AggregateKey aggregate, CancellationToken ct = default)
     {
@@ -158,12 +165,30 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     private async Task PullUntilDrained(IEnumerable<string>? resync,
         CancellationToken ct)
     {
+        // Repair resyncs ride the FIRST pull only — the server re-emits the
+        // floor on every request carrying pull.Resync, so re-sending rewinds
+        // the cursor into a ping-pong. Crash-in-between stays covered: the
+        // uncovered flag re-fires the repair on the next PullAllAsync round.
+        var first = true;
+        // Progress = the cursor's high-water mark. A resync rewind can drop
+        // the cursor below the delivered page, so neither page.Last nor
+        // cursor<page.To bounds the loop — a run of non-advancing pages is
+        // the real stall signal; bound it instead of spinning to timeout.
+        var highWater = -1L;
+        var stalls = 0;
         SyncPageMessage page;
+        long cursor;
         do
         {
-            page = await PullAsync(resync, ct);
+            page = await PullAsync(first ? resync : null, ct);
+            first = false;
+            cursor = await store.GetCursorAsync(ct);
+            if (cursor > highWater) { highWater = cursor; stalls = 0; }
+            else if (++stalls >= MaxPullStalls)
+                throw new SyncPullStuckException(
+                    $"pull made no progress for {stalls} pages — cursor {cursor}, last page to {page.To}");
         }
-        while (!page.Last || await store.GetCursorAsync(ct) < page.To);
+        while (!page.Last || cursor < page.To);
     }
 
     /// <summary>
@@ -246,6 +271,13 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
         // purged (or never-seen) base and corrupt it.
         var rewinding = resync.Where(kv => kv.Value < page.From)
             .Select(kv => kv.Key).ToHashSet();
+        // Ops past the repair bound are terminal — skip them so the pull
+        // completes; the divergent replica stays flagged by its
+        // repair-failed row instead of re-triggering repair forever.
+        var poisoned = (await store.GetConflictsAsync(ct))
+            .Where(c => c.State == ClientConflictStates.RepairFailed
+                && c.OpSeq is not null && c.Attempts > MaxRepairAttempts)
+            .Select(c => (c.Aggregate, c.OpSeq!.Value)).ToHashSet();
         // Apply failure (corrupt replica base): queue a repair — the scope is
         // marked uncovered durably and its remaining ops this page are
         // skipped; the repair pass replays it from the scope floor.
@@ -257,13 +289,15 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
                     || rewinding.Contains(scope) || failedScopes.Contains(scope)))
                 continue;
             if (op.Scope is null && failedAggs.Contains(op.Agg)) continue;
+            if (poisoned.Contains((op.Agg, op.Seq))) continue;
             try
             {
                 await ApplyDataOpAsync(op, ct);
             }
             catch (ReplicaApplyException e)
             {
-                if (await RequestRepairAsync(e.Op, e, ct) is { } failed)
+                if (await RequestRepairAsync(e.Op, e, ct) is { Repair: true } verdict
+                    && verdict.Scope is { } failed)
                 {
                     failedScopes.Add(failed);
                     uncovered.Add(failed);
@@ -478,11 +512,32 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     /// <summary>Poison-op repair (the legacy client's resync-on-apply-failure):
     /// the aggregate's BaseSeq is reset so its replayed history re-applies
     /// from the root add, its scope is durably flagged uncovered + queued as
-    /// a repair pull, and the failure lands in the conflict queue. Returns
-    /// the scope the repair replays (null → a full rewind is owed).</summary>
-    private async Task<string?> RequestRepairAsync(PageOp op, Exception e,
-        CancellationToken ct)
+    /// a repair pull, and the failure lands in the conflict queue. Past
+    /// <see cref="MaxRepairAttempts"/> the op is terminal: repair stops, the
+    /// scope's uncovered flag clears (a permanently-broken op must not hold
+    /// the scope hostage — the replica stays flagged for review), and the
+    /// page loop skips the aggregate. Returns (repair, scope) — scope null
+    /// means a full rewind is owed; Repair false means terminal.</summary>
+    private async Task<(bool Repair, string? Scope)> RequestRepairAsync(
+        PageOp op, Exception e, CancellationToken ct)
     {
+        var conflict = await store.AddConflictAsync(new ClientConflict
+        {
+            OpId = $"repair-{op.Agg}-{op.Seq}",
+            Aggregate = op.Agg,
+            OpSeq = op.Seq,
+            ClientDiff = Serialize(op.Diff),
+            State = ClientConflictStates.RepairFailed,
+            Reason = e.Message,
+        }, ct);
+        if (conflict.Attempts > MaxRepairAttempts)
+        {
+            var done = op.Scope ?? (await store.GetReplicaAsync(op.Agg, ct))?.Scope;
+            if (done is not null)
+                await store.ResyncFromAsync(
+                    await store.GetCursorAsync(ct), [done], ct);
+            return (false, null);
+        }
         var replica = await store.GetReplicaAsync(op.Agg, ct);
         var repairScope = op.Scope ?? replica?.Scope;
         // The replica's BaseSeq vouches only for ops applied to a healthy
@@ -498,15 +553,7 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
             await store.MarkUncoveredAsync([repairScope], ct);
             _repairScopes.Add(repairScope);
         }
-        await store.AddConflictAsync(new ClientConflict
-        {
-            OpId = $"repair-{op.Agg}-{op.Seq}",
-            Aggregate = op.Agg,
-            ClientDiff = Serialize(op.Diff),
-            State = ClientConflictStates.RepairFailed,
-            Reason = e.Message,
-        }, ct);
-        return repairScope;
+        return (true, repairScope);
     }
 
     private async Task<List<ClientOutboxOp>> PendingForAsync(string aggregate, CancellationToken ct) =>
@@ -521,3 +568,8 @@ public sealed class SyncClient(ISyncStore store, ISyncTransport transport)
     private static string Serialize(IReadOnlyList<PatchOp> ops) =>
         JsonSerializer.Serialize(ops, SyncMessageSerializer.Options);
 }
+
+/// <summary>Pull made no forward progress for several consecutive pages —
+/// a resync ping-pong or stuck-page loop fails fast instead of spinning
+/// until the transport times out.</summary>
+public sealed class SyncPullStuckException(string message) : Exception(message);

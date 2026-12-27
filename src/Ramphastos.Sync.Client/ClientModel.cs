@@ -71,6 +71,12 @@ public sealed class ClientConflict
     public Guid Id { get; set; } = Guid.NewGuid();
     public required string OpId { get; set; }
     public required string Aggregate { get; set; }
+    /// <summary>The inbound op's aggregate_seq when this row records an
+    /// apply failure — the poison-pill skip matches on it.</summary>
+    public long? OpSeq { get; set; }
+    /// <summary>Times the op requeued — queueing dedupes on OpId and counts
+    /// up; past the repair bound an op is terminal and skipped on replay.</summary>
+    public int Attempts { get; set; }
     public required string ClientDiff { get; set; }
     public string? ServerDiff { get; set; }
     public required string State { get; set; }

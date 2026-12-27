@@ -21,9 +21,10 @@ internal static partial class Idb
     internal static partial Task<string> GetAll(string store);
 
     /// <summary>Put a JSON entity whose key is the store's keyPath. Returns
-    /// the assigned key for auto-increment stores.</summary>
+    /// the assigned key as a string — auto-increment stores get a numeric
+    /// key, keyPath stores (replicas, state) get a string key.</summary>
     [JSImport("idb.put", Module)]
-    internal static partial Task<double> Put(string store, string json);
+    internal static partial Task<string> Put(string store, string json);
 
     [JSImport("idb.del", Module)]
     internal static partial Task Delete(string store, string key);
@@ -71,7 +72,7 @@ public sealed class IndexedDbSyncStore : ISyncStore
         CancellationToken ct = default)
     {
         op.Queued = DateTimeOffset.UtcNow;
-        op.Seq = (long)await Idb.Put(Outbox, Ser(op));
+        op.Seq = long.Parse(await Idb.Put(Outbox, Ser(op)));
         return op;
     }
 
@@ -140,10 +141,29 @@ public sealed class IndexedDbSyncStore : ISyncStore
         await Idb.Put(State, Ser(state));
     }
 
-    public async Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default)
+    public async Task<ClientConflict> AddConflictAsync(ClientConflict conflict, CancellationToken ct = default)
     {
-        conflict.Created = DateTimeOffset.UtcNow;
-        conflict.Seq = (long)await Idb.Put(Conflicts, Ser(conflict));
+        // One row per op — a requeue bumps the attempt count instead of
+        // appending a duplicate (the opId index makes the lookup cheap).
+        var rows = JsonSerializer.Deserialize<List<ClientConflict>>(
+            await Idb.ByIndex(Conflicts, "opId", conflict.OpId), JsonOpts) ?? [];
+        var existing = rows.OrderByDescending(c => c.Seq).FirstOrDefault();
+        if (existing is null)
+        {
+            conflict.Created = DateTimeOffset.UtcNow;
+            if (conflict.Attempts == 0) conflict.Attempts = 1;
+            conflict.Seq = long.Parse(await Idb.Put(Conflicts, Ser(conflict)));
+            return conflict;
+        }
+        existing.Attempts++;
+        existing.State = conflict.State;
+        existing.OpSeq = conflict.OpSeq ?? existing.OpSeq;
+        existing.ClientDiff = conflict.ClientDiff;
+        existing.ServerDiff = conflict.ServerDiff ?? existing.ServerDiff;
+        existing.Reason = conflict.Reason;
+        existing.Outcome = conflict.Outcome;
+        await Idb.Put(Conflicts, Ser(existing));
+        return existing;
     }
 
     public async Task<List<ClientConflict>> GetConflictsAsync(

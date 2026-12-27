@@ -15,11 +15,11 @@ test("outbox assigns monotonically increasing seq", async () => {
     JSON.stringify({ seq: 0, opId: "c-1", aggregate: "wo/1" }));
   const k2 = await idb.put("outbox",
     JSON.stringify({ seq: 0, opId: "c-2", aggregate: "wo/2" }));
-  assert.ok(k2 > k1, `assigned keys must increase (${k1} → ${k2})`);
+  assert.ok(Number(k2) > Number(k1), `assigned keys must increase (${k1} → ${k2})`);
 
   const all = JSON.parse(await idb.getAll("outbox"));
   assert.equal(all.length, 2);
-  assert.equal(all.find((o) => o.opId === "c-1").seq, k1,
+  assert.equal(all.find((o) => o.opId === "c-1").seq, Number(k1),
     "the generated key lands on the stored row's keyPath");
 });
 
@@ -34,7 +34,7 @@ test("byIndex returns matching rows for resolve lookups", async () => {
     JSON.stringify({ seq: 0, opId: "c-9", state: "conflicted" }));
   const rows = JSON.parse(await idb.byIndex("conflicts", "opId", "c-9"));
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].seq, id);
+  assert.equal(rows[0].seq, Number(id));
 
   // Re-put with the assigned seq updates in place — no duplicate.
   rows[0].state = "resolved";

@@ -89,6 +89,44 @@ public abstract class SyncJournalFactsBase
     }
 
     [SkippableFact]
+    public async Task Scope_migration_journals_snapshot_plus_tombstone()
+    {
+        await using var h = CreateHost();
+        var wo = new WorkOrder { Title = "a", Dept = "x" };
+        h.Db.Orders.Add(wo);
+        await h.Db.SaveChangesAsync();
+
+        // Move the aggregate between scopes: a mid-history diff under the new
+        // scope can't replay for devices that never received the aggregate —
+        // the migration must journal a self-contained snapshot instead.
+        wo.Dept = "y";
+        await h.Db.SaveChangesAsync();
+
+        h.Journal.Should().HaveCount(3);
+        var tomb = h.Journal[1];
+        tomb.AggregateSeq.Should().Be(2);
+        tomb.Tombstone.Should().BeTrue();
+        tomb.Scope.Should().Be("dept/x",
+            "the tombstone rides the OLD scope so its holders drop the replica");
+        SyncHost.Ops(tomb).Should().ContainSingle().Which
+            .Should().Match<PatchOp>(o => o.Op == PatchOp.Remove && o.Path == "");
+
+        var add = h.Journal[2];
+        add.AggregateSeq.Should().Be(3);
+        add.Tombstone.Should().BeFalse();
+        add.Scope.Should().Be("dept/y");
+        var op = SyncHost.Ops(add).Should().ContainSingle().Subject;
+        op.Op.Should().Be(PatchOp.Add);
+        op.Path.Should().Be("");
+        JsonNode.DeepEquals(op.Value, SyncHost.Projection.Project(wo)).Should().BeTrue(
+            "the new-scope row carries the whole doc — replayable from nothing");
+
+        // Replay parity: post-migration history yields the projected doc.
+        JsonNode.DeepEquals(SyncHost.Replay($"wo/{wo.Id}", h.Journal),
+            SyncHost.Projection.Project(wo)).Should().BeTrue();
+    }
+
+    [SkippableFact]
     public async Task Delete_writes_tombstone()
     {
         await using var h = CreateHost();

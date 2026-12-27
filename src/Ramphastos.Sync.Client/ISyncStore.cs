@@ -42,7 +42,10 @@ public interface ISyncStore
     Task MarkUncoveredAsync(IEnumerable<string> scopes, CancellationToken ct = default);
 
     // Conflict queue.
-    Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default);
+    /// <summary>One row per op — queueing dedupes on <see cref="ClientConflict.OpId"/>:
+    /// a requeue bumps <see cref="ClientConflict.Attempts"/> and refreshes the
+    /// row instead of appending a duplicate. Returns the stored entry.</summary>
+    Task<ClientConflict> AddConflictAsync(ClientConflict conflict, CancellationToken ct = default);
     Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default);
     /// <summary>Transition a queued conflict to resolved{outcome, reason} —
     /// true when a matching entry existed.</summary>
@@ -167,11 +170,29 @@ public sealed class EfSyncStore(DbContext db) : ISyncStore
         await db.SaveChangesAsync(ct);
     }
 
-    public async Task AddConflictAsync(ClientConflict conflict, CancellationToken ct = default)
+    public async Task<ClientConflict> AddConflictAsync(ClientConflict conflict, CancellationToken ct = default)
     {
-        conflict.Created = DateTimeOffset.UtcNow;
-        Conflicts.Add(conflict);
+        // One row per op — a requeue (repair resyncs, re-push rejects) bumps
+        // the attempt count instead of appending a duplicate.
+        var existing = await Conflicts.Where(c => c.OpId == conflict.OpId)
+            .OrderByDescending(c => c.Seq).FirstOrDefaultAsync(ct);
+        if (existing is null)
+        {
+            conflict.Created = DateTimeOffset.UtcNow;
+            if (conflict.Attempts == 0) conflict.Attempts = 1;
+            Conflicts.Add(conflict);
+            await db.SaveChangesAsync(ct);
+            return conflict;
+        }
+        existing.Attempts++;
+        existing.State = conflict.State;
+        existing.OpSeq = conflict.OpSeq ?? existing.OpSeq;
+        existing.ClientDiff = conflict.ClientDiff;
+        existing.ServerDiff = conflict.ServerDiff ?? existing.ServerDiff;
+        existing.Reason = conflict.Reason;
+        existing.Outcome = conflict.Outcome;
         await db.SaveChangesAsync(ct);
+        return existing;
     }
 
     public Task<List<ClientConflict>> GetConflictsAsync(CancellationToken ct = default) =>
