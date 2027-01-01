@@ -7,4 +7,8 @@
     <Description>Versioned wire contracts for the Ramphastos sync protocol. Zero dependencies.</Description>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\Ramphastos.Patch\Ramphastos.Patch.csproj" />
+  </ItemGroup>
+
 </Project>

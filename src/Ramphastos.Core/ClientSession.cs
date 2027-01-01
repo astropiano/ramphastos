@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Ramphastos.Protocol;
+using Ramphastos.Patch;
 
 namespace Ramphastos.Core;
 

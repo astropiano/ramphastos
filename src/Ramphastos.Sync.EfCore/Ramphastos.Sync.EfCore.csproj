@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Description>Durable-sync journal capture: SaveChanges interceptor draining ChangeTracker entries through ISyncProjection mappers into sync_journal rows, in the same transaction.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
+    <ProjectReference Include="..\Ramphastos.Sync.Core\Ramphastos.Sync.Core.csproj" />
+    <ProjectReference Include="..\Ramphastos.Sync.Protocol\Ramphastos.Sync.Protocol.csproj" />
+  </ItemGroup>
+
+</Project>

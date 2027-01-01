@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Ramphastos.Protocol;
+using Ramphastos.Patch;
 
 namespace Ramphastos.Core;
 

@@ -6,8 +6,21 @@
   <Folder Name="/src/">
     <Project Path="src/Ramphastos.Core.Facts/Ramphastos.Core.Facts.csproj" />
     <Project Path="src/Ramphastos.Core/Ramphastos.Core.csproj" />
+    <Project Path="src/Ramphastos.Patch/Ramphastos.Patch.csproj" />
     <Project Path="src/Ramphastos.Protocol/Ramphastos.Protocol.csproj" />
     <Project Path="src/Ramphastos.Server/Ramphastos.Server.csproj" />
+    <Project Path="src/Ramphastos.Sync.Client/Ramphastos.Sync.Client.csproj" />
+    <Project Path="src/Ramphastos.Sync.Client.Browser/Ramphastos.Sync.Client.Browser.csproj" />
+    <Project Path="src/Ramphastos.Sync.Client.Facts/Ramphastos.Sync.Client.Facts.csproj" />
+    <Project Path="src/Ramphastos.Sync.Core/Ramphastos.Sync.Core.csproj" />
+    <Project Path="src/Ramphastos.Sync.EfCore/Ramphastos.Sync.EfCore.csproj" />
+    <Project Path="src/Ramphastos.Sync.Fuzz/Ramphastos.Sync.Fuzz.csproj" />
+    <Project Path="src/Ramphastos.Sync.EfCore.Facts/Ramphastos.Sync.EfCore.Facts.csproj" />
+    <Project Path="src/Ramphastos.Sync.Protocol/Ramphastos.Sync.Protocol.csproj" />
+    <Project Path="src/Ramphastos.Sync.Protocol.Facts/Ramphastos.Sync.Protocol.Facts.csproj" />
+    <Project Path="src/Ramphastos.Sync.Server/Ramphastos.Sync.Server.csproj" />
+    <Project Path="src/Ramphastos.Sync.Server.Facts/Ramphastos.Sync.Server.Facts.csproj" />
+    <Project Path="src/Ramphastos.Sync.Core.Facts/Ramphastos.Sync.Core.Facts.csproj" />
     <Project Path="src/Ramphastos.TestSdk/Ramphastos.TestSdk.csproj" />
   </Folder>
 </Solution>

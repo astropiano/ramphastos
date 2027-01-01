@@ -1,0 +1,41 @@
+{
+  "name": "ramphastos-sync-client",
+  "version": "0.1.0",
+  "description": "Thin host-selection bridge for Ramphastos durable sync — talks to the .NET sync host (sidecar IPC, embedded bridge, or remote server); contains no sync semantics",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/astropiano/ramphastos.git",
+    "directory": "src/client/ramphastos-sync-client"
+  },
+  "license": "MIT",
+  "keywords": [
+    "sync",
+    "offline-first",
+    "durable-sync",
+    "ramphastos"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "npm run build && node --test test/idb.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "fake-indexeddb": "^6.2.9",
+    "typescript": "^5.8.0"
+  }
+}
