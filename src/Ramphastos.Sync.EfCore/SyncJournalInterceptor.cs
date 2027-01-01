@@ -104,6 +104,11 @@ public sealed class SyncJournalInterceptor : SaveChangesInterceptor
                     || dirtyOwners.Contains(e.Entity))
                 .Select(e => (Entry: e, Projection: _projections.GetValueOrDefault(e.Entity.GetType())))
                 .Where(x => x.Projection is not null)
+                // The tracker enumerates Added entries before Deleted — a
+                // delete+recreate in one save (restore upsert) would journal
+                // add-then-tombstone and the replica ends deleted. Order the
+                // true operation sequence: removal first, rebirth second.
+                .OrderBy(x => x.Entry.State == EntityState.Deleted ? 0 : 1)
                 .ToList();
         var pending = capture is null ? [] : capture.Pending.ToList();
         if (jobs.Count == 0 && pending.Count == 0) return;
